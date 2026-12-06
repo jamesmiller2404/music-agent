@@ -8,6 +8,7 @@ from google.genai import types
 import re
 import datetime
 import time
+from dotenv import load_dotenv
 
 def load_download_history(archive_path):
     """Reads the yt-dlp archive file into a Python set for fast checking."""
@@ -196,6 +197,12 @@ def ask_ai_for_tracklist(album_query, retries=3):
                 return {}
 
 def main():
+    load_dotenv()
+
+    if not os.environ.get("GEMINI_API_KEY"):
+        print(" Error: GEMINI_API_KEY environment variable is not set.")
+        sys.exit(1)
+        
     parser = argparse.ArgumentParser(description="AI-Agent CLI to curate and download music from YouTube.")
     
     # 1. Change 'query' to optional by adding nargs="?"

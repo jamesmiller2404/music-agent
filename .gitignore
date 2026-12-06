@@ -3,3 +3,4 @@ __pycache__/
 .download_history.txt
 202*_*
 Album_*
+.env
