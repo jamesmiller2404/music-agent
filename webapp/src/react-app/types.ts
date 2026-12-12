@@ -1,0 +1,146 @@
+export interface RunnerStatus {
+  online: boolean;
+  paused: boolean;
+  active_user?: string | null;
+  active_label?: string | null;
+  queue_depth?: number;
+  error?: string;
+}
+
+export interface MeResponse {
+  user_email: string;
+  runner: RunnerStatus;
+}
+
+export interface DiscographyAlbum {
+  title: string;
+  year: number | null;
+  release_group_id?: string;
+  collection_id?: number;
+  is_soundtrack: boolean;
+}
+
+export interface DiscographyResponse {
+  source: string;
+  artist_name: string;
+  note?: string | null;
+  albums: DiscographyAlbum[];
+}
+
+export interface DbEditionOption {
+  option_id: string;
+  source: "MusicBrainz" | "iTunes";
+  release_id?: string;
+  release_group_id?: string;
+  collection_id?: number;
+  artist: string;
+  album: string;
+  edition: string;
+  edition_label?: string;
+  notes?: string;
+  search_qualifier?: string;
+  year: number | null;
+  track_count: number;
+  disc_count: number;
+  format: string;
+  country: string;
+}
+
+export interface ConversationTurn {
+  role: "User" | "Agent";
+  content: string;
+}
+
+export interface EditionsResponse {
+  clarifying_question: string | null;
+  options: DbEditionOption[];
+  raw_count: number;
+  raw_db?: DbEditionOption[];
+}
+
+export interface VerifiedTrack {
+  track: number;
+  disc: number;
+  title: string;
+  artist: string;
+  duration_sec: number | null;
+}
+
+export interface VerifiedTracklist {
+  source: string;
+  release_id?: string;
+  release_group_id?: string;
+  collection_id?: number;
+  artwork_url?: string | null;
+  album: string;
+  edition: string;
+  year: number | null;
+  artist: string;
+  search_qualifier?: string;
+  tracks: VerifiedTrack[];
+}
+
+export interface YouTubeCandidate {
+  id: string;
+  title: string;
+  channel: string;
+  views: number | null;
+  duration: number | null;
+  url: string;
+  auth_tier?: number;
+}
+
+export interface MatchedTrackPlanItem {
+  track: number;
+  title: string;
+  artist: string;
+  duration_sec: number | null;
+  status: "matched" | "already_downloaded" | "unmatched";
+  reason: string;
+  selected_id: string | null;
+  is_long: boolean;
+  candidates: YouTubeCandidate[];
+}
+
+export interface AlbumMatchResponse {
+  matched_count: number;
+  tracks: MatchedTrackPlanItem[];
+  full_album_option: { candidate: YouTubeCandidate; reason: string } | null;
+}
+
+export interface TrackSearchResponse {
+  looks_like_album: boolean;
+  album_suggestion: string | null;
+  dedup_note: string | null;
+  selected: Array<YouTubeCandidate & { is_full_album: boolean; reason: string }>;
+  raw_candidates?: YouTubeCandidate[];
+}
+
+export interface JobStateResponse {
+  job_id: string;
+  album_label: string;
+  status: "queued" | "running" | "completed" | "failed";
+  total_tracks: number;
+  completed_tracks: number;
+  zip_ready: boolean;
+  zip_filename: string | null;
+  tracks: Array<{
+    index: number;
+    track: number | null;
+    title: string;
+    artist: string | null;
+    album: string | null;
+    status: "queued" | "downloading" | "done" | "failed";
+    filename: string | null;
+    downloaded_video_id: string | null;
+    error: string | null;
+  }>;
+}
+
+export interface HistoryItem {
+  video_id: string;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  downloaded_at: string;
+}

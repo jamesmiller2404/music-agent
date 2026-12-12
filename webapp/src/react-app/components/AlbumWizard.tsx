@@ -1,0 +1,725 @@
+import React, { useEffect, useState } from "react";
+import {
+  createDownloadJob,
+  fetchAlbumEditions,
+  fetchAlbumTracklist,
+  fetchJobState,
+  formatDuration,
+  formatViews,
+  getJobDownloadUrl,
+  matchAlbumTracks,
+} from "../api/client";
+import type {
+  AlbumMatchResponse,
+  ConversationTurn,
+  DbEditionOption,
+  EditionsResponse,
+  JobStateResponse,
+  VerifiedTracklist,
+} from "../types";
+
+export interface AlbumLaunchSeed {
+  query: string;
+  preselectedRgId?: string | null;
+  preselectedArtist?: string | null;
+  nonce: number;
+}
+
+interface AlbumWizardProps {
+  seed: AlbumLaunchSeed | null;
+  runnerOnline: boolean;
+  runnerPaused: boolean;
+  allowLong: boolean;
+  showDebug: boolean;
+}
+
+export default function AlbumWizard({
+  seed,
+  runnerOnline,
+  runnerPaused,
+  allowLong,
+  showDebug,
+}: AlbumWizardProps) {
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [query, setQuery] = useState("");
+  const [conversation, setConversation] = useState<ConversationTurn[]>([]);
+  const [clarifyInput, setClarifyInput] = useState("");
+  const [editionsData, setEditionsData] = useState<EditionsResponse | null>(null);
+  const [tracklist, setTracklist] = useState<VerifiedTracklist | null>(null);
+  const [selectedTracks, setSelectedTracks] = useState<Set<number>>(new Set());
+  const [ignoreHistory, setIgnoreHistory] = useState(false);
+
+  const [matchResult, setMatchResult] = useState<AlbumMatchResponse | null>(null);
+  const [chosenVideoByTrack, setChosenVideoByTrack] = useState<Record<number, string>>({});
+  const [skippedTracks, setSkippedTracks] = useState<Set<number>>(new Set());
+
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [jobState, setJobState] = useState<JobStateResponse | null>(null);
+
+  const [loadingMsg, setLoadingMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Triggered when jumping here from Discography or Track Search banner
+  useEffect(() => {
+    if (!seed) return;
+    setQuery(seed.query);
+    setStep(1);
+    setConversation([]);
+    setEditionsData(null);
+    setTracklist(null);
+    setMatchResult(null);
+    setJobId(null);
+    setJobState(null);
+    void runEditionLookup(seed.query, [], seed.preselectedRgId, seed.preselectedArtist);
+  }, [seed]);
+
+  // Poll active job progress every 1.5s until completed/failed
+  useEffect(() => {
+    if (!jobId) return;
+    let active = true;
+
+    const poll = async () => {
+      try {
+        const state = await fetchJobState(jobId);
+        if (!active) return;
+        setJobState(state);
+        if (state.status === "completed" || state.status === "failed") {
+          active = false;
+        }
+      } catch (e) {
+        if (active) setError(e instanceof Error ? e.message : String(e));
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(() => {
+      if (active) void poll();
+    }, 1500);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [jobId]);
+
+  async function runEditionLookup(
+    searchText: string,
+    conv: ConversationTurn[],
+    preselectedRgId?: string | null,
+    preselectedArtist?: string | null
+  ) {
+    const clean = searchText.trim();
+    if (!clean) return;
+    setError(null);
+    setLoadingMsg("Searching MusicBrainz & iTunes for verified editions...");
+    try {
+      const data = await fetchAlbumEditions({
+        query: clean,
+        conversation: conv,
+        preselected_rg_id: preselectedRgId || null,
+        preselected_artist: preselectedArtist || null,
+      });
+      setEditionsData(data);
+      setStep(1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMsg(null);
+    }
+  }
+
+  async function handleSearchSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setConversation([]);
+    setTracklist(null);
+    setMatchResult(null);
+    setJobId(null);
+    setJobState(null);
+    await runEditionLookup(query, []);
+  }
+
+  async function handleClarifySubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!clarifyInput.trim() || !editionsData) return;
+    const shownSummary = editionsData.options
+      .map((ed, i) => `${i + 1}. [${ed.year ?? "????"}] ${ed.album} - ${ed.edition_label || ed.edition} (${ed.artist}, ${ed.track_count} tracks)`)
+      .join(", ");
+    const nextConv: ConversationTurn[] = [
+      ...conversation,
+      { role: "Agent", content: `Presented verified editions: ${shownSummary}` },
+      { role: "User", content: clarifyInput.trim() },
+    ];
+    setConversation(nextConv);
+    setClarifyInput("");
+    await runEditionLookup(query, nextConv);
+  }
+
+  async function handleSelectEdition(option: DbEditionOption) {
+    setError(null);
+    setLoadingMsg(`Loading official tracklist from ${option.source}...`);
+    try {
+      const data = await fetchAlbumTracklist(option);
+      setTracklist(data);
+      setSelectedTracks(new Set(data.tracks.map((t) => t.track)));
+      setStep(2);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMsg(null);
+    }
+  }
+
+  async function handleFindYouTubeMatches() {
+    if (!tracklist) return;
+    const subset = tracklist.tracks.filter((t) => selectedTracks.has(t.track));
+    if (subset.length === 0) {
+      setError("Select at least one track.");
+      return;
+    }
+    setError(null);
+    setLoadingMsg(`Searching YouTube & verifying ${subset.length} tracks with Gemini...`);
+    try {
+      const res = await matchAlbumTracks({ ...tracklist, tracks: subset }, ignoreHistory);
+      setMatchResult(res);
+      const initialChoices: Record<number, string> = {};
+      const initialSkipped = new Set<number>();
+      for (const t of res.tracks) {
+        if (t.selected_id) {
+          initialChoices[t.track] = t.selected_id;
+          if (!allowLong && t.is_long) {
+            initialSkipped.add(t.track);
+          }
+        }
+      }
+      setChosenVideoByTrack(initialChoices);
+      setSkippedTracks(initialSkipped);
+      setStep(3);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMsg(null);
+    }
+  }
+
+  function buildAlbumLabel(tl: VerifiedTracklist): string {
+    const ed = (tl.edition || "").trim();
+    const skipNames = new Set([
+      "standard",
+      "standard edition",
+      "original",
+      "original release",
+      "official release",
+      "digital release",
+    ]);
+    if (ed && !skipNames.has(ed.toLowerCase())) {
+      if (tl.year && ed.includes(String(tl.year))) return `${tl.album} (${ed})`;
+      if (tl.year) return `${tl.album} (${tl.year} - ${ed})`;
+      return `${tl.album} (${ed})`;
+    }
+    return tl.year ? `${tl.album} (${tl.year})` : tl.album;
+  }
+
+  async function handleStartDownload(useFullAlbumFallback = false) {
+    if (!tracklist || !matchResult) return;
+    setError(null);
+    const albumLabel = buildAlbumLabel(tracklist);
+
+    let jobTracks: Array<{
+      track?: number | null;
+      title: string;
+      artist?: string;
+      album?: string;
+      year?: number | null;
+      urls: string[];
+      video_ids: string[];
+    }> = [];
+
+    if (useFullAlbumFallback && matchResult.full_album_option) {
+      const c = matchResult.full_album_option.candidate;
+      jobTracks = [
+        {
+          track: null,
+          title: albumLabel,
+          artist: tracklist.artist,
+          album: albumLabel,
+          year: tracklist.year,
+          urls: [c.url],
+          video_ids: [c.id],
+        },
+      ];
+    } else {
+      for (const item of matchResult.tracks) {
+        if (item.status !== "matched" || skippedTracks.has(item.track)) continue;
+        const primaryId = chosenVideoByTrack[item.track] || item.selected_id;
+        if (!primaryId) continue;
+        const primary = item.candidates.find((c) => c.id === primaryId);
+        if (!primary) continue;
+        const fallbacks = item.candidates.filter((c) => c.id !== primary.id).slice(0, 2);
+        const ordered = [primary, ...fallbacks];
+        jobTracks.push({
+          track: item.track,
+          title: item.title,
+          artist: item.artist || tracklist.artist,
+          album: albumLabel,
+          year: tracklist.year,
+          urls: ordered.map((o) => o.url),
+          video_ids: ordered.map((o) => o.id),
+        });
+      }
+    }
+
+    if (jobTracks.length === 0) {
+      setError("No tracks selected to download.");
+      return;
+    }
+
+    setLoadingMsg("Starting download job on host PC...");
+    try {
+      const created = await createDownloadJob({
+        mode: "album",
+        album_label: albumLabel,
+        artist: tracklist.artist,
+        year: tracklist.year,
+        artwork_url: tracklist.artwork_url,
+        tracks: jobTracks,
+      });
+      setJobId(created.job_id);
+      setStep(4);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMsg(null);
+    }
+  }
+
+  const readyToDownloadCount = matchResult
+    ? matchResult.tracks.filter(
+        (t) => t.status === "matched" && !skippedTracks.has(t.track) && Boolean(chosenVideoByTrack[t.track] || t.selected_id)
+      ).length
+    : 0;
+
+  return (
+    <div>
+      <div className="stepper">
+        {[
+          { n: 1, label: "1. Choose Edition" },
+          { n: 2, label: "2. Confirm Tracklist" },
+          { n: 3, label: "3. Verify Matches" },
+          { n: 4, label: "4. Download" },
+        ].map((s) => (
+          <span
+            key={s.n}
+            className={`step-chip ${step === s.n ? "current" : step > s.n ? "done" : ""}`}
+          >
+            {s.label}
+          </span>
+        ))}
+      </div>
+
+      {error && <div className="banner error">{error}</div>}
+      {loadingMsg && (
+        <div className="loading-banner" role="status" aria-live="polite">
+          <span className="spinner" />
+          <span>{loadingMsg}</span>
+        </div>
+      )}
+
+      {/* STEP 1: Album Search & Edition Clarification */}
+      {step === 1 && (
+        <div className="card">
+          <h2>Find a Complete Album or Soundtrack</h2>
+          <p className="muted" style={{ marginTop: -6, marginBottom: 14 }}>
+            Searches MusicBrainz &amp; iTunes to identify exact official editions (Original, Collector&apos;s, Anniversary, Deluxe, etc.).
+          </p>
+          <form className="search-row" onSubmit={handleSearchSubmit}>
+            <input
+              className="input"
+              placeholder="e.g. Close Encounters of the Third Kind, Star Wars A New Hope, Dune, Boston..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <button className="btn" type="submit" disabled={Boolean(loadingMsg)}>
+              {loadingMsg && <span className="spinner sm" />}
+              {loadingMsg ? "Searching..." : "Search Editions"}
+            </button>
+          </form>
+
+          {editionsData && (
+            <div style={{ marginTop: 18 }}>
+              {editionsData.clarifying_question && (
+                <div className="banner info">💬 {editionsData.clarifying_question}</div>
+              )}
+
+              {editionsData.options.length > 0 && (
+                <div className="edition-grid">
+                  {editionsData.options.map((ed) => (
+                    <button
+                      key={ed.option_id}
+                      type="button"
+                      className="edition-card"
+                      onClick={() => handleSelectEdition(ed)}
+                      disabled={Boolean(loadingMsg)}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+                        <span className="badge">{ed.year ?? "????"}</span>
+                        <span className="badge">{ed.source}</span>
+                      </div>
+                      <div style={{ fontWeight: 700, fontSize: "1rem", marginBottom: 4 }}>{ed.album}</div>
+                      <div style={{ color: "#a5b4fc", fontSize: "0.88rem", marginBottom: 6 }}>
+                        {ed.edition_label || ed.edition} · {ed.track_count} tracks
+                      </div>
+                      <div className="muted" style={{ marginBottom: 6 }}>
+                        by {ed.artist}
+                      </div>
+                      {ed.notes && <div className="muted" style={{ fontSize: "0.82rem" }}>{ed.notes}</div>}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <form className="search-row" onSubmit={handleClarifySubmit} style={{ marginTop: 14 }}>
+                <input
+                  className="input"
+                  placeholder="Not the edition you meant? Type a clarification (e.g. '1998 Collector's Edition' or '1984 Toto')..."
+                  value={clarifyInput}
+                  onChange={(e) => setClarifyInput(e.target.value)}
+                />
+                <button className="btn secondary" type="submit" disabled={Boolean(loadingMsg) || !clarifyInput.trim()}>
+                  Clarify with AI
+                </button>
+              </form>
+
+              {showDebug && editionsData.raw_db && (
+                <details style={{ marginTop: 14 }}>
+                  <summary className="muted" style={{ cursor: "pointer" }}>
+                    Raw DB Editions ({editionsData.raw_count} found)
+                  </summary>
+                  <pre className="debug-json">{JSON.stringify(editionsData.raw_db, null, 2)}</pre>
+                </details>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STEP 2: Official Tracklist Confirmation & Subset Picker */}
+      {step === 2 && tracklist && (
+        <div className="card">
+          <div className="album-header">
+            {tracklist.artwork_url && (
+              <img className="album-cover" src={tracklist.artwork_url} alt={tracklist.album} />
+            )}
+            <div style={{ flex: 1 }}>
+              <div style={{ display: "flex", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
+                <span className="badge official">Verified via {tracklist.source}</span>
+                {tracklist.year && <span className="badge">{tracklist.year}</span>}
+                <span className="badge">{tracklist.tracks.length} tracks</span>
+              </div>
+              <h2 style={{ margin: "0 0 4px" }}>{tracklist.album}</h2>
+              <div className="muted">
+                {tracklist.artist} · {tracklist.edition}
+              </div>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              marginBottom: 12,
+            }}
+          >
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                className="btn secondary small"
+                type="button"
+                onClick={() => setSelectedTracks(new Set(tracklist.tracks.map((t) => t.track)))}
+              >
+                Select All
+              </button>
+              <button
+                className="btn secondary small"
+                type="button"
+                onClick={() => setSelectedTracks(new Set())}
+              >
+                Clear All
+              </button>
+            </div>
+            <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={ignoreHistory}
+                onChange={(e) => setIgnoreHistory(e.target.checked)}
+              />
+              Allow re-downloading tracks already in my history
+            </label>
+          </div>
+
+          <div className="track-list" style={{ maxHeight: 420, overflowY: "auto", marginBottom: 16 }}>
+            {tracklist.tracks.map((t) => (
+              <label key={t.track} className="track-row" style={{ cursor: "pointer" }}>
+                <span className="track-left">
+                  <input
+                    type="checkbox"
+                    checked={selectedTracks.has(t.track)}
+                    onChange={(e) => {
+                      const next = new Set(selectedTracks);
+                      if (e.target.checked) next.add(t.track);
+                      else next.delete(t.track);
+                      setSelectedTracks(next);
+                    }}
+                  />
+                  <span className="muted" style={{ width: 26 }}>
+                    {String(t.track).padStart(2, "0")}.
+                  </span>
+                  <span>{t.title}</span>
+                </span>
+                <span className="muted">{formatDuration(t.duration_sec)}</span>
+              </label>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <button className="btn secondary" type="button" onClick={() => setStep(1)}>
+              ← Change Edition
+            </button>
+            <button
+              className="btn"
+              type="button"
+              onClick={handleFindYouTubeMatches}
+              disabled={Boolean(loadingMsg) || selectedTracks.size === 0 || !runnerOnline || runnerPaused}
+            >
+              {loadingMsg && <span className="spinner sm" />}
+              {loadingMsg ? "Searching YouTube..." : `Find & Verify YouTube Audio (${selectedTracks.size} tracks) →`}
+            </button>
+          </div>
+
+          {showDebug && (
+            <details style={{ marginTop: 14 }}>
+              <summary className="muted" style={{ cursor: "pointer" }}>Raw Tracklist JSON</summary>
+              <pre className="debug-json">{JSON.stringify(tracklist, null, 2)}</pre>
+            </details>
+          )}
+        </div>
+      )}
+
+      {/* STEP 3: YouTube Match Review & Override Table */}
+      {step === 3 && tracklist && matchResult && (
+        <div className="card">
+          <h2 style={{ marginBottom: 6 }}>Review Verified YouTube Matches</h2>
+          <p className="muted" style={{ marginTop: 0, marginBottom: 14 }}>
+            Official channels are prioritized automatically. You can swap any track to an alternate upload or skip it before downloading.
+          </p>
+
+          {matchResult.matched_count === 0 && matchResult.full_album_option && (
+            <div className="banner warn" style={{ flexDirection: "column", alignItems: "flex-start" }}>
+              <div>
+                <strong>No individual tracks found — 1 full-album upload available:</strong>
+                <div style={{ marginTop: 4 }}>
+                  {matchResult.full_album_option.candidate.title} — {matchResult.full_album_option.candidate.channel} (
+                  {formatDuration(matchResult.full_album_option.candidate.duration)})
+                </div>
+                {matchResult.full_album_option.reason && (
+                  <div className="muted">{matchResult.full_album_option.reason}</div>
+                )}
+              </div>
+              <button
+                className="btn success"
+                type="button"
+                onClick={() => handleStartDownload(true)}
+                disabled={Boolean(loadingMsg) || !runnerOnline || runnerPaused}
+              >
+                Download Single Full-Album MP3
+              </button>
+            </div>
+          )}
+
+          <div className="track-list" style={{ marginBottom: 18 }}>
+            {matchResult.tracks.map((item) => {
+              const selectedId = chosenVideoByTrack[item.track] || item.selected_id || "";
+              const currentCand = item.candidates.find((c) => c.id === selectedId);
+              const isSkipped = skippedTracks.has(item.track);
+
+              return (
+                <div key={item.track} className="track-row" style={{ opacity: isSkipped ? 0.55 : 1 }}>
+                  <div style={{ flex: 1, minWidth: 260 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>
+                        {String(item.track).padStart(2, "0")}. {item.title}
+                      </strong>
+                      <span className="muted">({formatDuration(item.duration_sec)})</span>
+                      {currentCand && (currentCand.auth_tier ?? 1) === 0 && (
+                        <span className="badge official">Official</span>
+                      )}
+                      {item.is_long && <span className="badge warn">&gt;10 min</span>}
+                    </div>
+
+                    {item.status === "matched" && currentCand && (
+                      <div className="muted" style={{ marginTop: 4 }}>
+                        <a href={currentCand.url} target="_blank" rel="noreferrer">
+                          {currentCand.title}
+                        </a>{" "}
+                        — {currentCand.channel} · {formatDuration(currentCand.duration)}{" "}
+                        {formatViews(currentCand.views)}
+                      </div>
+                    )}
+                    {item.status === "already_downloaded" && (
+                      <div className="muted" style={{ marginTop: 4 }}>
+                        ⏭️ Already in your download history
+                      </div>
+                    )}
+                    {item.status === "unmatched" && (
+                      <div style={{ color: "#fca5a5", fontSize: "0.84rem", marginTop: 4 }}>
+                        ❌ No valid upload found {item.reason ? `(${item.reason})` : ""}
+                      </div>
+                    )}
+                  </div>
+
+                  {item.status === "matched" && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {item.candidates.length > 1 && (
+                        <select
+                          className="select"
+                          value={selectedId}
+                          onChange={(e) =>
+                            setChosenVideoByTrack((prev) => ({ ...prev, [item.track]: e.target.value }))
+                          }
+                        >
+                          {item.candidates.map((c, idx) => (
+                            <option key={c.id} value={c.id}>
+                              #{idx + 1} {(c.auth_tier ?? 1) === 0 ? "[Official] " : ""}
+                              {c.channel} ({formatDuration(c.duration)})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        className="btn secondary small"
+                        onClick={() => {
+                          const next = new Set(skippedTracks);
+                          if (next.has(item.track)) next.delete(item.track);
+                          else next.add(item.track);
+                          setSkippedTracks(next);
+                        }}
+                      >
+                        {isSkipped ? "Include" : "Skip"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <button className="btn secondary" type="button" onClick={() => setStep(2)}>
+              ← Back to Tracklist
+            </button>
+            <button
+              className="btn success"
+              type="button"
+              onClick={() => handleStartDownload(false)}
+              disabled={Boolean(loadingMsg) || readyToDownloadCount === 0 || !runnerOnline || runnerPaused}
+            >
+              Start Downloading ({readyToDownloadCount} tracks)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 4: Live Progress & Direct Browser Downloads */}
+      {step === 4 && !jobState && (
+        <div className="card">
+          <div className="loading-banner" role="status" aria-live="polite">
+            <span className="spinner" />
+            <span>Starting download job and connecting to host PC runner...</span>
+          </div>
+        </div>
+      )}
+      {step === 4 && jobState && (
+        <div className="card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <div>
+              <h2 style={{ marginBottom: 4 }}>{jobState.album_label}</h2>
+              <div className="muted">
+                Status: <strong>{jobState.status.toUpperCase()}</strong> ({jobState.completed_tracks}/
+                {jobState.total_tracks} completed)
+              </div>
+            </div>
+
+            {jobState.zip_ready && (
+              <a className="btn success" href={getJobDownloadUrl(jobState.job_id)}>
+                ⬇ Download Complete Album (.zip)
+              </a>
+            )}
+          </div>
+
+          <div className="progress-bar-bg">
+            <div
+              className="progress-bar-fill"
+              style={{
+                width: `${
+                  jobState.total_tracks > 0
+                    ? Math.round((jobState.completed_tracks / jobState.total_tracks) * 100)
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+
+          {jobState.status === "completed" && (
+            <div className="banner success">
+              🎉 Ready! All MP3s include official ID3v2.3 tags and embedded album artwork. Files auto-clean from host staging in ~25 minutes.
+            </div>
+          )}
+
+          <div className="track-list" style={{ marginBottom: 16 }}>
+            {jobState.tracks.map((t) => (
+              <div key={t.index} className="track-row">
+                <div className="track-left">
+                  <span className="muted" style={{ width: 26 }}>
+                    {t.track !== null ? `${String(t.track).padStart(2, "0")}.` : "•"}
+                  </span>
+                  <div>
+                    <div>{t.title}</div>
+                    {t.error && <div style={{ color: "#fca5a5", fontSize: "0.8rem" }}>{t.error}</div>}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span
+                    className={`badge ${
+                      t.status === "done" ? "official" : t.status === "downloading" ? "warn" : ""
+                    }`}
+                  >
+                    {t.status}
+                  </span>
+                  {t.status === "done" && (
+                    <a className="btn secondary small" href={getJobDownloadUrl(jobState.job_id, t.index)}>
+                      ⬇ MP3
+                    </a>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <button
+            className="btn secondary"
+            type="button"
+            onClick={() => {
+              setStep(1);
+              setJobId(null);
+              setJobState(null);
+            }}
+          >
+            Download Another Album
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

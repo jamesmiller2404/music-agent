@@ -1,0 +1,746 @@
+import { Hono } from "hono";
+import type { MusicAgentEnv, MusicAgentExecutionContext } from "./env";
+import {
+  clearUserHistory,
+  createJobRecord,
+  getUserHistoryIds,
+  listUserHistory,
+  recordDownloadedTrack,
+  updateJobRecord,
+} from "./db";
+import {
+  callRunner,
+  extractClientTelemetry,
+  getRunnerHealth,
+  reportActivityToRunner,
+} from "./runnerClient";
+import {
+  ALBUM_TRACK_BATCH_SIZE,
+  LONG_TRACK_THRESHOLD_SEC,
+  getChannelAuthenticityTier,
+  isLikelyFullAlbumVideo,
+  isNonOfficialJunk,
+  titleMatchesTrack,
+} from "./services/utils";
+import {
+  MbRateLimiter,
+  mbFetchArtistDiscography,
+  mbFetchDistinctEditionsForRg,
+  mbFetchReleaseTracklist,
+  mbSearchReleaseGroups,
+  type DbEditionOption,
+  type VerifiedTracklist,
+} from "./services/musicbrainz";
+import {
+  itunesFetchAlbumTracklist,
+  itunesFetchArtistDiscography,
+  itunesSearchAlbums,
+} from "./services/itunes";
+import { resolveAlbumCoverArtUrl } from "./services/coverart";
+import {
+  askAiToCurateDbEditions,
+  askAiToFilterTracks,
+  askAiToMatchAlbumTracks,
+  askAiToParseAlbumQuery,
+  askAiToPickBestFullAlbum,
+  askAiToResolveArtistName,
+  type ConversationTurn,
+  type YouTubeCandidate,
+} from "./services/gemini";
+
+const app = new Hono<{ Bindings: MusicAgentEnv }>();
+
+async function getAuthenticatedUserEmail(
+  request: Request,
+  ctx?: MusicAgentExecutionContext
+): Promise<string> {
+  // 1. Native Cloudflare Access on *.workers.dev
+  try {
+    const identity = await ctx?.access?.getIdentity();
+    if (identity?.email) return identity.email.toLowerCase();
+  } catch {
+    // Fall through to header / local dev check
+  }
+
+  // 2. Standard Cloudflare Access header
+  const headerEmail = request.headers.get("Cf-Access-Authenticated-User-Email");
+  if (headerEmail) return headerEmail.trim().toLowerCase();
+
+  // 3. Local dev fallback (localhost / 127.0.0.1 only)
+  const hostname = new URL(request.url).hostname;
+  if (hostname === "localhost" || hostname === "127.0.0.1") {
+    return "local@dev";
+  }
+  return "guest@music-agent";
+}
+
+function logEvent(level: "info" | "error", payload: Record<string, unknown>) {
+  const line = JSON.stringify({ ts: new Date().toISOString(), ...payload });
+  if (level === "error") console.error(line);
+  else console.log(line);
+}
+
+// ---------------------------------------------------------------------------
+// Health & Current User Identity
+// ---------------------------------------------------------------------------
+app.get("/api/me", async (c) => {
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const runner = await getRunnerHealth(c.env, email);
+  return c.json({
+    user_email: email,
+    runner,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Artist / Composer Discography (--list-albums)
+// ---------------------------------------------------------------------------
+app.get("/api/discography", async (c) => {
+  const q = (c.req.query("q") || "").trim();
+  if (!q) return c.json({ error: "Query parameter 'q' is required." }, 400);
+  if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
+
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const telemetry = extractClientTelemetry(c.req.raw);
+  logEvent("info", { event: "discography_lookup", user: email, query: q, ip: telemetry.ip, loc: telemetry.location });
+  c.executionCtx.waitUntil(
+    reportActivityToRunner(c.env, email, telemetry, "Discography Lookup", q, "MusicBrainz / iTunes")
+  );
+
+  const resolved = await askAiToResolveArtistName(c.env.GEMINI_API_KEY, q);
+  const artistSearch = resolved.artist_name || q;
+
+  const mb = new MbRateLimiter();
+  let disco = await mbFetchArtistDiscography(mb, artistSearch);
+  if (!disco || disco.albums.length === 0) {
+    disco = await itunesFetchArtistDiscography(artistSearch);
+  }
+  if (!disco || disco.albums.length === 0) {
+    return c.json({ error: `Could not find official discography for '${q}'.` }, 404);
+  }
+
+  return c.json({
+    ...disco,
+    note: resolved.note,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Album Edition Discovery & Conversational Clarification (--album Step 1)
+// ---------------------------------------------------------------------------
+app.post("/api/album/editions", async (c) => {
+  if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
+
+  const body = (await c.req.json()) as {
+    query?: string;
+    conversation?: ConversationTurn[];
+    preselected_rg_id?: string | null;
+    preselected_artist?: string | null;
+  };
+  const query = (body.query || "").trim();
+  if (!query) return c.json({ error: "Album query is required." }, 400);
+
+  const conversation = Array.isArray(body.conversation) ? body.conversation : [];
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const telemetry = extractClientTelemetry(c.req.raw);
+  const latestClarify = conversation.filter((t) => t.role === "User").slice(-1)[0]?.content;
+  const searchSummary = latestClarify ? `${query} (clarified: ${latestClarify})` : query;
+  logEvent("info", { event: "album_editions", user: email, query, turns: conversation.length, ip: telemetry.ip });
+  c.executionCtx.waitUntil(
+    reportActivityToRunner(c.env, email, telemetry, "Album Editions Search", searchSummary, "MusicBrainz / iTunes + Gemini")
+  );
+
+  const parsed =
+    body.preselected_rg_id && conversation.length === 0
+      ? {
+          album_search: query,
+          artist_search: body.preselected_artist || null,
+          alternate_queries: [] as string[],
+          edition_preference: null,
+        }
+      : await askAiToParseAlbumQuery(c.env.GEMINI_API_KEY, query, conversation);
+
+  const mb = new MbRateLimiter();
+  const dbEditions: DbEditionOption[] = [];
+  const seenOptionIds = new Set<string>();
+  const rgsToInspect: Array<{ id: string; title: string; artist: string; year: number | null }> = [];
+  const seenRgIds = new Set<string>();
+
+  if (body.preselected_rg_id && conversation.length === 0) {
+    rgsToInspect.push({
+      id: body.preselected_rg_id,
+      title: query,
+      artist: body.preselected_artist || "",
+      year: null,
+    });
+    seenRgIds.add(body.preselected_rg_id);
+  }
+
+  const searchedRgs = await mbSearchReleaseGroups(mb, parsed.album_search || query, parsed.artist_search, 8);
+  if (parsed.alternate_queries.length > 0 && searchedRgs.length < 3) {
+    const seenSearch = new Set(searchedRgs.map((rg) => rg.id).filter(Boolean));
+    for (const alt of parsed.alternate_queries.slice(0, 2)) {
+      const altRgs = await mbSearchReleaseGroups(mb, alt, parsed.artist_search, 5);
+      for (const rg of altRgs) {
+        if (rg.id && !seenSearch.has(rg.id)) {
+          searchedRgs.push(rg);
+          seenSearch.add(rg.id);
+        }
+      }
+    }
+  }
+
+  for (const rg of searchedRgs) {
+    if (rg.id && !seenRgIds.has(rg.id)) {
+      seenRgIds.add(rg.id);
+      const yrMatch = (rg["first-release-date"] || "").match(/^(\d{4})/);
+      rgsToInspect.push({
+        id: rg.id,
+        title: rg.title || parsed.album_search || query,
+        artist: parsed.artist_search || "",
+        year: yrMatch ? Number(yrMatch[1]) : null,
+      });
+    }
+  }
+
+  // Run iTunes search concurrently while inspecting up to 5 MusicBrainz release-groups
+  const itunesTerm = parsed.artist_search
+    ? `${parsed.artist_search} ${parsed.album_search || query}`
+    : parsed.album_search || query;
+  const itunesPromise = itunesSearchAlbums(itunesTerm, 8);
+
+  for (const rgInfo of rgsToInspect.slice(0, 5)) {
+    const mbEds = await mbFetchDistinctEditionsForRg(mb, rgInfo.id, rgInfo.title, rgInfo.artist, rgInfo.year);
+    for (const ed of mbEds.slice(0, 15)) {
+      if (!seenOptionIds.has(ed.option_id)) {
+        dbEditions.push(ed);
+        seenOptionIds.add(ed.option_id);
+      }
+    }
+  }
+
+  for (const ed of await itunesPromise) {
+    if (!seenOptionIds.has(ed.option_id)) {
+      dbEditions.push(ed);
+      seenOptionIds.add(ed.option_id);
+    }
+  }
+
+  if (dbEditions.length === 0) {
+    return c.json({
+      parsed,
+      clarifying_question: `No official releases were found in MusicBrainz or iTunes for '${query}'. Try adding the artist or year.`,
+      options: [],
+      raw_count: 0,
+    });
+  }
+
+  const curated = await askAiToCurateDbEditions(c.env.GEMINI_API_KEY, query, dbEditions, conversation);
+  return c.json({
+    parsed,
+    clarifying_question: curated.clarifying_question,
+    options: curated.options,
+    raw_count: dbEditions.length,
+    raw_db: dbEditions.slice(0, 20),
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Verified Tracklist & Cover Art Lookup (--album Step 2)
+// ---------------------------------------------------------------------------
+app.post("/api/album/tracklist", async (c) => {
+  const option = (await c.req.json()) as DbEditionOption;
+  if (!option?.option_id) return c.json({ error: "option_id is required." }, 400);
+
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const telemetry = extractClientTelemetry(c.req.raw);
+  c.executionCtx.waitUntil(
+    reportActivityToRunner(
+      c.env,
+      email,
+      telemetry,
+      "Tracklist Lookup",
+      `${option.artist || ""} — ${option.album || option.option_id} (${option.edition_label || option.edition || ""})`.trim(),
+      option.source || "DB"
+    )
+  );
+
+  let albumData: VerifiedTracklist | null = null;
+  if (option.option_id.startsWith("mb:")) {
+    const mb = new MbRateLimiter();
+    albumData = await mbFetchReleaseTracklist(mb, option.option_id.slice(3));
+  } else if (option.option_id.startsWith("itunes:")) {
+    albumData = await itunesFetchAlbumTracklist(option.option_id.slice(7));
+  }
+
+  if (!albumData) {
+    return c.json({ error: "Could not load tracklist from MusicBrainz/iTunes." }, 404);
+  }
+
+  if (option.edition_label) albumData.edition = option.edition_label;
+  if (option.release_group_id) albumData.release_group_id = option.release_group_id;
+  if (option.year && !albumData.year) albumData.year = option.year;
+  albumData.search_qualifier = option.search_qualifier || "";
+  albumData.artwork_url = await resolveAlbumCoverArtUrl(albumData);
+
+  return c.json(albumData);
+});
+
+// ---------------------------------------------------------------------------
+// YouTube Track Matching & Deduplication (--album Step 3)
+// ---------------------------------------------------------------------------
+app.post("/api/album/match", async (c) => {
+  if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
+
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const telemetry = extractClientTelemetry(c.req.raw);
+  const body = (await c.req.json()) as {
+    album: VerifiedTracklist;
+    ignore_history?: boolean;
+  };
+  const albumData = body.album;
+  if (!albumData || !Array.isArray(albumData.tracks) || albumData.tracks.length === 0) {
+    return c.json({ error: "Album with non-empty tracks array is required." }, 400);
+  }
+
+  const historyIds = body.ignore_history ? new Set<string>() : await getUserHistoryIds(c.env.DB, email);
+
+  // Build clean unqualified search queries per track (exact same logic proven in CLI)
+  let cleanQualifier = (albumData.search_qualifier || "").trim();
+  if (
+    cleanQualifier &&
+    /\b(original|standard|digital|official|release|expanded|deluxe|bonus|remaster(?:ed)?|anniversary)\b/i.test(
+      cleanQualifier
+    )
+  ) {
+    cleanQualifier = "";
+  }
+
+  const batchQueries = albumData.tracks.map((t) => {
+    const trackArtist = t.artist || albumData.artist;
+    const ytTitle = t.title.replace(/\s*\/\s*/g, " ").trim();
+    const baseQuery = `${trackArtist} ${ytTitle}`.trim();
+    const queries: Array<{ query: string; fetch_amount: number }> = [
+      { query: `${baseQuery} Official Audio`, fetch_amount: 6 },
+      { query: baseQuery, fetch_amount: 7 },
+    ];
+    if (cleanQualifier) {
+      queries.push({ query: `${baseQuery} ${cleanQualifier}`, fetch_amount: 4 });
+    }
+    return {
+      track: t.track,
+      title: t.title,
+      artist: trackArtist,
+      album_fallback_query:
+        albumData.album.toLowerCase() !== trackArtist.toLowerCase()
+          ? `${trackArtist} ${albumData.album} ${ytTitle}`
+          : null,
+      queries,
+    };
+  });
+
+  // Delegate YouTube metadata scraping to the local Windows runner (residential IP!)
+  let runnerResp: Response;
+  try {
+    runnerResp = await callRunner(c.env, "/yt-search-batch", {
+      method: "POST",
+      userEmail: email,
+      telemetry,
+      body: {
+        label: `${albumData.artist} — ${albumData.album}`,
+        tracks: batchQueries,
+        history_ids: Array.from(historyIds),
+      },
+    });
+  } catch {
+    return c.json({ error: "Host PC download server is offline. Please try again when it is online." }, 503);
+  }
+
+  if (!runnerResp.ok) {
+    const errText = await runnerResp.text();
+    return c.json({ error: `Runner search failed (${runnerResp.status}): ${errText}` }, runnerResp.status as 503);
+  }
+
+  const scrapePayload = (await runnerResp.json()) as {
+    results: Array<{ track: number; candidates: YouTubeCandidate[]; skipped_history: number }>;
+  };
+  const scrapeByTrack = new Map(scrapePayload.results.map((r) => [String(r.track), r]));
+
+  const fullAlbumPool = new Map<string, YouTubeCandidate>();
+  const scrapedEntries = albumData.tracks.map((t) => {
+    const scraped = scrapeByTrack.get(String(t.track)) || { candidates: [], skipped_history: 0 };
+    const trackArtist = t.artist || albumData.artist;
+    const expectedDur = t.duration_sec;
+    const artistList = [trackArtist, albumData.artist];
+
+    const filtered: YouTubeCandidate[] = [];
+    for (const cand of scraped.candidates) {
+      if (isLikelyFullAlbumVideo(cand.title, cand.duration, expectedDur)) {
+        fullAlbumPool.set(cand.id, cand);
+        continue;
+      }
+      if (expectedDur && expectedDur >= 120 && cand.duration !== null && cand.duration < 45) {
+        continue;
+      }
+      if (isNonOfficialJunk(cand.title, cand.channel, t.title, albumData.album)) {
+        continue;
+      }
+      if (!titleMatchesTrack(cand.title, t.title)) {
+        continue;
+      }
+      filtered.push({
+        ...cand,
+        auth_tier: getChannelAuthenticityTier(cand.channel, artistList),
+      });
+    }
+
+    filtered.sort((a, b) => {
+      const tierDiff = (a.auth_tier ?? 1) - (b.auth_tier ?? 1);
+      if (tierDiff !== 0) return tierDiff;
+      const coarse = (dur: number | null) => {
+        if (!expectedDur || dur === null) return 0;
+        const minOk = Math.min(expectedDur - 60, expectedDur * 0.5);
+        const maxOk = Math.max(expectedDur + 60, expectedDur * 1.8);
+        return dur >= minOk && dur <= maxOk ? 0 : 1;
+      };
+      const coarseDiff = coarse(a.duration) - coarse(b.duration);
+      if (coarseDiff !== 0) return coarseDiff;
+      return (b.views || 0) - (a.views || 0);
+    });
+
+    return {
+      track: t.track,
+      title: t.title,
+      artist: trackArtist,
+      duration_sec: expectedDur,
+      candidates: filtered.slice(0, 8),
+      skipped_history: scraped.skipped_history,
+    };
+  });
+
+  // Batched Gemini verification
+  const entriesWithCands = scrapedEntries.filter((e) => e.candidates.length > 0);
+  const aiMatches = new Map<string, { selected_ids: string[]; confidence?: string; reason?: string }>();
+  const usedIds = new Set<string>();
+
+  for (let i = 0; i < entriesWithCands.length; i += ALBUM_TRACK_BATCH_SIZE) {
+    const batch = entriesWithCands.slice(i, i + ALBUM_TRACK_BATCH_SIZE);
+    const batchMap = await askAiToMatchAlbumTracks(c.env.GEMINI_API_KEY, albumData, batch, usedIds);
+    for (const [k, v] of batchMap.entries()) {
+      aiMatches.set(k, v);
+      if (v.selected_ids[0]) usedIds.add(v.selected_ids[0]);
+    }
+  }
+
+  const assignedPrimary = new Set<string>();
+  const trackPlan = scrapedEntries.map((e) => {
+    const byId = new Map(e.candidates.map((c) => [c.id, c]));
+    const m = aiMatches.get(String(e.track));
+    let ranked: YouTubeCandidate[] = [];
+    let reason = m?.reason || "";
+
+    if (m && Array.isArray(m.selected_ids)) {
+      for (const vid of m.selected_ids) {
+        const cand = byId.get(vid);
+        if (cand && !assignedPrimary.has(cand.id)) ranked.push(cand);
+      }
+    } else if (e.candidates.length > 0 && !m) {
+      reason = "Fallback top official match";
+      for (const cand of e.candidates) {
+        if (!assignedPrimary.has(cand.id)) {
+          ranked.push(cand);
+          if (ranked.length >= 3) break;
+        }
+      }
+    }
+
+    // Official-channel promotion/rescue guardrail
+    const isLiveTrack = e.title.toLowerCase().includes("live");
+    const needsRescue =
+      (ranked.length === 0 && !isLiveTrack) || (ranked.length > 0 && (ranked[0].auth_tier ?? 1) > 0);
+    if (needsRescue) {
+      for (const cand of e.candidates) {
+        if ((cand.auth_tier ?? 1) !== 0 || assignedPrimary.has(cand.id)) continue;
+        if (!isLiveTrack && cand.title.toLowerCase().includes("live")) continue;
+        if (e.duration_sec && cand.duration !== null) {
+          const minOk = Math.min(e.duration_sec - 60, e.duration_sec * 0.5);
+          const maxOk = Math.max(e.duration_sec + 60, e.duration_sec * 1.8);
+          if (cand.duration < minOk || cand.duration > maxOk) continue;
+        }
+        ranked = [cand, ...ranked.filter((rc) => rc.id !== cand.id)];
+        break;
+      }
+    }
+
+    // Also include remaining top candidates as user-selectable alternatives in the GUI dropdown
+    const alternatives = [...ranked];
+    for (const cand of e.candidates) {
+      if (!alternatives.some((a) => a.id === cand.id) && !assignedPrimary.has(cand.id)) {
+        alternatives.push(cand);
+        if (alternatives.length >= 5) break;
+      }
+    }
+
+    let status: "matched" | "already_downloaded" | "unmatched";
+    if (ranked.length > 0) {
+      assignedPrimary.add(ranked[0].id);
+      status = "matched";
+    } else if (e.skipped_history > 0 && e.candidates.length === 0) {
+      status = "already_downloaded";
+    } else {
+      status = "unmatched";
+    }
+
+    return {
+      track: e.track,
+      title: e.title,
+      artist: e.artist,
+      duration_sec: e.duration_sec,
+      status,
+      reason,
+      selected_id: ranked[0]?.id || null,
+      is_long: Boolean(ranked[0]?.duration && ranked[0].duration > LONG_TRACK_THRESHOLD_SEC),
+      candidates: alternatives,
+    };
+  });
+
+  const matchedCount = trackPlan.filter((t) => t.status === "matched").length;
+  let fullAlbumOption: { candidate: YouTubeCandidate; reason: string } | null = null;
+  if (matchedCount === 0 && fullAlbumPool.size > 0) {
+    const picked = await askAiToPickBestFullAlbum(
+      c.env.GEMINI_API_KEY,
+      albumData,
+      Array.from(fullAlbumPool.values())
+    );
+    fullAlbumOption = { candidate: picked.best, reason: picked.reason };
+  }
+
+  return c.json({
+    matched_count: matchedCount,
+    tracks: trackPlan,
+    full_album_option: fullAlbumOption,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Default Smart Track Search (Deduplicated)
+// ---------------------------------------------------------------------------
+app.post("/api/search/tracks", async (c) => {
+  if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
+
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const telemetry = extractClientTelemetry(c.req.raw);
+  const body = (await c.req.json()) as { query?: string; number?: number; ignore_history?: boolean };
+  const query = (body.query || "").trim();
+  const targetAmount = Math.max(1, Math.min(20, Number(body.number || 5)));
+  if (!query) return c.json({ error: "Search query is required." }, 400);
+
+  const historyIds = body.ignore_history ? new Set<string>() : await getUserHistoryIds(c.env.DB, email);
+
+  let runnerResp: Response;
+  try {
+    runnerResp = await callRunner(c.env, "/yt-search", {
+      method: "POST",
+      userEmail: email,
+      telemetry,
+      body: {
+        query,
+        fetch_amount: Math.max(15, targetAmount * 5),
+        history_ids: Array.from(historyIds),
+      },
+    });
+  } catch {
+    return c.json({ error: "Host PC download server is offline." }, 503);
+  }
+
+  if (!runnerResp.ok) {
+    return c.json({ error: `Runner search failed (${runnerResp.status})` }, runnerResp.status as 503);
+  }
+
+  const data = (await runnerResp.json()) as { candidates: YouTubeCandidate[] };
+  const pool = (data.candidates || []).slice(0, Math.max(15, targetAmount * 3));
+  if (pool.length === 0) {
+    return c.json({
+      looks_like_album: false,
+      album_suggestion: query,
+      dedup_note: null,
+      selected: [],
+      raw_candidates: [],
+    });
+  }
+
+  const curated = await askAiToFilterTracks(c.env.GEMINI_API_KEY, pool, query, targetAmount);
+  return c.json({
+    ...curated,
+    raw_candidates: pool,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Download Jobs (Create -> Poll Live Progress -> Stream ZIP/MP3)
+// ---------------------------------------------------------------------------
+app.post("/api/jobs", async (c) => {
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const telemetry = extractClientTelemetry(c.req.raw);
+  const body = (await c.req.json()) as {
+    mode: "album" | "tracks";
+    album_label: string;
+    artist?: string;
+    year?: number | null;
+    artwork_url?: string | null;
+    tracks: Array<{
+      track?: number | null;
+      title: string;
+      artist?: string;
+      album?: string;
+      year?: number | null;
+      urls: string[];
+      video_ids: string[];
+    }>;
+  };
+
+  if (!Array.isArray(body.tracks) || body.tracks.length === 0) {
+    return c.json({ error: "At least one track is required to start a download job." }, 400);
+  }
+
+  const jobId = crypto.randomUUID();
+  let runnerResp: Response;
+  try {
+    runnerResp = await callRunner(c.env, "/jobs", {
+      method: "POST",
+      userEmail: email,
+      telemetry,
+      body: {
+        job_id: jobId,
+        user_email: email,
+        ...body,
+      },
+    });
+  } catch {
+    return c.json({ error: "Host PC download server is offline." }, 503);
+  }
+
+  if (!runnerResp.ok) {
+    const errBody = await runnerResp.text();
+    return c.json({ error: errBody || `Runner rejected job (${runnerResp.status})` }, runnerResp.status as 503);
+  }
+
+  await createJobRecord(c.env.DB, {
+    id: jobId,
+    user_email: email,
+    mode: body.mode || "album",
+    album_label: body.album_label || "Download",
+    total_tracks: body.tracks.length,
+  });
+
+  logEvent("info", { event: "job_created", job_id: jobId, user: email, tracks: body.tracks.length });
+  return c.json(await runnerResp.json(), 202);
+});
+
+app.get("/api/jobs/:id", async (c) => {
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const jobId = c.req.param("id");
+
+  let runnerResp: Response;
+  try {
+    runnerResp = await callRunner(c.env, `/jobs/${encodeURIComponent(jobId)}`, {
+      method: "GET",
+      userEmail: email,
+    });
+  } catch {
+    return c.json({ error: "Host PC download server is offline." }, 503);
+  }
+
+  if (!runnerResp.ok) {
+    return c.json({ error: "Job not found or expired." }, runnerResp.status as 404);
+  }
+
+  const jobState = (await runnerResp.json()) as {
+    job_id: string;
+    status: string;
+    completed_tracks: number;
+    tracks: Array<{
+      status: string;
+      downloaded_video_id?: string | null;
+      title?: string;
+      artist?: string;
+      album?: string;
+    }>;
+  };
+
+  // Sync completed tracks into per-user D1 history in the background
+  c.executionCtx.waitUntil(
+    (async () => {
+      try {
+        await updateJobRecord(c.env.DB, jobId, jobState.status, jobState.completed_tracks || 0);
+        for (const t of jobState.tracks || []) {
+          if (t.status === "done" && t.downloaded_video_id) {
+            await recordDownloadedTrack(c.env.DB, email, {
+              video_id: t.downloaded_video_id,
+              title: t.title,
+              artist: t.artist,
+              album: t.album,
+            });
+          }
+        }
+      } catch (err) {
+        logEvent("error", { event: "history_sync_error", job_id: jobId, error: String(err) });
+      }
+    })()
+  );
+
+  return c.json(jobState);
+});
+
+app.get("/api/jobs/:id/download", async (c) => {
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const jobId = c.req.param("id");
+  const trackParam = c.req.query("track");
+  const qs = trackParam ? `?track=${encodeURIComponent(trackParam)}` : "";
+
+  let runnerResp: Response;
+  try {
+    runnerResp = await callRunner(c.env, `/jobs/${encodeURIComponent(jobId)}/download${qs}`, {
+      method: "GET",
+      userEmail: email,
+    });
+  } catch {
+    return c.json({ error: "Host PC download server is offline." }, 503);
+  }
+
+  if (!runnerResp.ok || !runnerResp.body) {
+    return c.json({ error: "File not ready or expired." }, runnerResp.status as 404);
+  }
+
+  // Stream bytes directly from runner to user browser without buffering in Worker memory
+  const headers = new Headers();
+  headers.set("Content-Type", runnerResp.headers.get("Content-Type") || "application/octet-stream");
+  const disp = runnerResp.headers.get("Content-Disposition");
+  if (disp) headers.set("Content-Disposition", disp);
+  const len = runnerResp.headers.get("Content-Length");
+  if (len) headers.set("Content-Length", len);
+
+  return new Response(runnerResp.body, { status: 200, headers });
+});
+
+// ---------------------------------------------------------------------------
+// Per-User Download History (D1)
+// ---------------------------------------------------------------------------
+app.get("/api/history", async (c) => {
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const items = await listUserHistory(c.env.DB, email);
+  return c.json({ user_email: email, items });
+});
+
+app.delete("/api/history", async (c) => {
+  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const deleted = await clearUserHistory(c.env.DB, email);
+  logEvent("info", { event: "history_cleared", user: email, deleted });
+  return c.json({ cleared: true, deleted });
+});
+
+export default {
+  fetch(request: Request, env: MusicAgentEnv, ctx: ExecutionContext): Response | Promise<Response> {
+    return app.fetch(request, env, ctx);
+  },
+} satisfies ExportedHandler<MusicAgentEnv>;

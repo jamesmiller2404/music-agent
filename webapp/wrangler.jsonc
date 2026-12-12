@@ -1,0 +1,39 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "music-agent",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-12",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "music-agent-db",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ]
+  // After creating your Cloudflare Tunnel + Workers VPC Service (see DEPLOY_CLOUDFLARE.md),
+  // uncomment the vpc_services block below and replace service_id with your VPC Service ID:
+  // "vpc_services": [
+  //   {
+  //     "binding": "LOCAL_RUNNER",
+  //     "service_id": "REPLACE_WITH_VPC_SERVICE_ID",
+  //     "remote": true
+  //   }
+  // ]
+}
