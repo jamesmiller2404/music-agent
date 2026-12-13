@@ -27,10 +27,11 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
     // non-json error
   }
   if (!resp.ok) {
-    const errMsg =
-      (parsed && typeof parsed === "object" && "error" in parsed && String((parsed as { error: string }).error)) ||
-      text ||
-      `Request failed (${resp.status})`;
+    const parsedErr =
+      parsed && typeof parsed === "object" && "error" in parsed
+        ? String((parsed as { error: unknown }).error)
+        : "";
+    const errMsg: string = parsedErr || text || `Request failed (${resp.status})`;
     throw new Error(errMsg);
   }
   return parsed as T;
