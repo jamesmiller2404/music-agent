@@ -1,5 +1,17 @@
 import { Hono } from "hono";
-import type { MusicAgentEnv, MusicAgentExecutionContext } from "./env";
+import type { MusicAgentEnv } from "./env";
+import {
+  buildSigningSecret,
+  checkLoginRateLimit,
+  clearFailedLogins,
+  clearSessionCookieHeader,
+  createSessionCookieHeader,
+  recordFailedLogin,
+  sanitizeDisplayName,
+  verifyPasscodeConstantTime,
+  verifySessionFromRequest,
+} from "./services/auth";
+import { sleep } from "./services/utils";
 import {
   clearUserHistory,
   createJobRecord,
@@ -48,30 +60,11 @@ import {
   type YouTubeCandidate,
 } from "./services/gemini";
 
-const app = new Hono<{ Bindings: MusicAgentEnv }>();
+const app = new Hono<{ Bindings: MusicAgentEnv; Variables: { userName: string } }>();
 
-async function getAuthenticatedUserEmail(
-  request: Request,
-  ctx?: MusicAgentExecutionContext
-): Promise<string> {
-  // 1. Native Cloudflare Access on *.workers.dev
-  try {
-    const identity = await ctx?.access?.getIdentity();
-    if (identity?.email) return identity.email.toLowerCase();
-  } catch {
-    // Fall through to header / local dev check
-  }
-
-  // 2. Standard Cloudflare Access header
-  const headerEmail = request.headers.get("Cf-Access-Authenticated-User-Email");
-  if (headerEmail) return headerEmail.trim().toLowerCase();
-
-  // 3. Local dev fallback (localhost / 127.0.0.1 only)
-  const hostname = new URL(request.url).hostname;
-  if (hostname === "localhost" || hostname === "127.0.0.1") {
-    return "local@dev";
-  }
-  return "guest@music-agent";
+function isLocalhostRequest(request: Request): boolean {
+  const host = new URL(request.url).hostname;
+  return host === "localhost" || host === "127.0.0.1";
 }
 
 function logEvent(level: "info" | "error", payload: Record<string, unknown>) {
@@ -81,10 +74,120 @@ function logEvent(level: "info" | "error", payload: Record<string, unknown>) {
 }
 
 // ---------------------------------------------------------------------------
+// Authentication Routes (Shared Invite Passcode + Display Name)
+// ---------------------------------------------------------------------------
+app.get("/api/auth/status", async (c) => {
+  const expectedPasscode = (c.env.APP_PASSWORD || "").trim();
+  if (!expectedPasscode) {
+    if (isLocalhostRequest(c.req.raw)) {
+      return c.json({ authenticated: true, auth_required: false, user_name: "local@dev" });
+    }
+    return c.json(
+      { authenticated: false, auth_required: true, user_name: null, misconfigured: true },
+      503
+    );
+  }
+
+  const signingSecret = buildSigningSecret(expectedPasscode, c.env.RUNNER_SECRET);
+  const session = await verifySessionFromRequest(c.req.raw, signingSecret);
+  return c.json({
+    authenticated: Boolean(session),
+    auth_required: true,
+    user_name: session?.name || null,
+  });
+});
+
+app.post("/api/auth/login", async (c) => {
+  const expectedPasscode = (c.env.APP_PASSWORD || "").trim();
+  const telemetry = extractClientTelemetry(c.req.raw);
+
+  if (!expectedPasscode) {
+    return c.json(
+      { error: "APP_PASSWORD secret is not configured on this Cloudflare Worker yet." },
+      503
+    );
+  }
+
+  const rate = checkLoginRateLimit(telemetry.ip);
+  if (!rate.allowed) {
+    return c.json(
+      { error: `Too many failed attempts. Please wait ${rate.retryAfterSec}s and try again.` },
+      429
+    );
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as { name?: string; passcode?: string };
+  const cleanName = sanitizeDisplayName(body.name || "");
+  if (!cleanName) {
+    return c.json({ error: "Please enter your name (1-32 characters)." }, 400);
+  }
+
+  const inputPasscode = String(body.passcode || "").trim();
+  const ok = await verifyPasscodeConstantTime(inputPasscode, expectedPasscode);
+  if (!ok) {
+    recordFailedLogin(telemetry.ip);
+    logEvent("error", { event: "login_failed", attempted_name: cleanName, ip: telemetry.ip, loc: telemetry.location });
+    c.executionCtx.waitUntil(
+      reportActivityToRunner(c.env, cleanName, telemetry, "Failed Login Attempt", "Incorrect passcode", "Blocked (401)")
+    );
+    await sleep(750);
+    return c.json({ error: "Incorrect passcode." }, 401);
+  }
+
+  clearFailedLogins(telemetry.ip);
+  const signingSecret = buildSigningSecret(expectedPasscode, c.env.RUNNER_SECRET);
+  const isHttps = new URL(c.req.url).protocol === "https:";
+  const cookieHeader = await createSessionCookieHeader(cleanName, signingSecret, isHttps);
+
+  logEvent("info", { event: "login_success", user: cleanName, ip: telemetry.ip, loc: telemetry.location });
+  c.executionCtx.waitUntil(
+    reportActivityToRunner(c.env, cleanName, telemetry, "Signed In", "Web App Login", "30-day session cookie issued")
+  );
+
+  c.header("Set-Cookie", cookieHeader);
+  return c.json({ authenticated: true, user_name: cleanName });
+});
+
+app.post("/api/auth/logout", (c) => {
+  const isHttps = new URL(c.req.url).protocol === "https:";
+  c.header("Set-Cookie", clearSessionCookieHeader(isHttps));
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Global Auth Middleware — Protects EVERY /api/* Endpoint Except /api/auth/*
+// ---------------------------------------------------------------------------
+app.use("/api/*", async (c, next) => {
+  if (c.req.path.startsWith("/api/auth/")) {
+    await next();
+    return;
+  }
+
+  const expectedPasscode = (c.env.APP_PASSWORD || "").trim();
+  if (!expectedPasscode) {
+    if (isLocalhostRequest(c.req.raw)) {
+      c.set("userName", "local@dev");
+      await next();
+      return;
+    }
+    return c.json({ error: "Server auth is not configured (missing APP_PASSWORD secret)." }, 503);
+  }
+
+  const signingSecret = buildSigningSecret(expectedPasscode, c.env.RUNNER_SECRET);
+  const session = await verifySessionFromRequest(c.req.raw, signingSecret);
+  if (!session) {
+    return c.json({ error: "Authentication required. Please sign in." }, 401);
+  }
+
+  c.set("userName", session.name);
+  await next();
+});
+
+// ---------------------------------------------------------------------------
 // Health & Current User Identity
 // ---------------------------------------------------------------------------
 app.get("/api/me", async (c) => {
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const runner = await getRunnerHealth(c.env, email);
   return c.json({
     user_email: email,
@@ -100,7 +203,7 @@ app.get("/api/discography", async (c) => {
   if (!q) return c.json({ error: "Query parameter 'q' is required." }, 400);
   if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
 
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const telemetry = extractClientTelemetry(c.req.raw);
   logEvent("info", { event: "discography_lookup", user: email, query: q, ip: telemetry.ip, loc: telemetry.location });
   c.executionCtx.waitUntil(
@@ -141,7 +244,7 @@ app.post("/api/album/editions", async (c) => {
   if (!query) return c.json({ error: "Album query is required." }, 400);
 
   const conversation = Array.isArray(body.conversation) ? body.conversation : [];
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const telemetry = extractClientTelemetry(c.req.raw);
   const latestClarify = conversation.filter((t) => t.role === "User").slice(-1)[0]?.content;
   const searchSummary = latestClarify ? `${query} (clarified: ${latestClarify})` : query;
@@ -252,7 +355,7 @@ app.post("/api/album/tracklist", async (c) => {
   const option = (await c.req.json()) as DbEditionOption;
   if (!option?.option_id) return c.json({ error: "option_id is required." }, 400);
 
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const telemetry = extractClientTelemetry(c.req.raw);
   c.executionCtx.waitUntil(
     reportActivityToRunner(
@@ -292,7 +395,7 @@ app.post("/api/album/tracklist", async (c) => {
 app.post("/api/album/match", async (c) => {
   if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
 
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const telemetry = extractClientTelemetry(c.req.raw);
   const body = (await c.req.json()) as {
     album: VerifiedTracklist;
@@ -528,7 +631,7 @@ app.post("/api/album/match", async (c) => {
 app.post("/api/search/tracks", async (c) => {
   if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
 
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const telemetry = extractClientTelemetry(c.req.raw);
   const body = (await c.req.json()) as { query?: string; number?: number; ignore_history?: boolean };
   const query = (body.query || "").trim();
@@ -580,7 +683,7 @@ app.post("/api/search/tracks", async (c) => {
 // Download Jobs (Create -> Poll Live Progress -> Stream ZIP/MP3)
 // ---------------------------------------------------------------------------
 app.post("/api/jobs", async (c) => {
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const telemetry = extractClientTelemetry(c.req.raw);
   const body = (await c.req.json()) as {
     mode: "album" | "tracks";
@@ -638,7 +741,7 @@ app.post("/api/jobs", async (c) => {
 });
 
 app.get("/api/jobs/:id", async (c) => {
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const jobId = c.req.param("id");
 
   let runnerResp: Response;
@@ -693,7 +796,7 @@ app.get("/api/jobs/:id", async (c) => {
 });
 
 app.get("/api/jobs/:id/download", async (c) => {
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const jobId = c.req.param("id");
   const trackParam = c.req.query("track");
   const qs = trackParam ? `?track=${encodeURIComponent(trackParam)}` : "";
@@ -727,13 +830,13 @@ app.get("/api/jobs/:id/download", async (c) => {
 // Per-User Download History (D1)
 // ---------------------------------------------------------------------------
 app.get("/api/history", async (c) => {
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const items = await listUserHistory(c.env.DB, email);
   return c.json({ user_email: email, items });
 });
 
 app.delete("/api/history", async (c) => {
-  const email = await getAuthenticatedUserEmail(c.req.raw, c.executionCtx as MusicAgentExecutionContext);
+  const email = c.get("userName");
   const deleted = await clearUserHistory(c.env.DB, email);
   logEvent("info", { event: "history_cleared", user: email, deleted });
   return c.json({ cleared: true, deleted });

@@ -37,6 +37,28 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  auth_required: boolean;
+  user_name: string | null;
+  misconfigured?: boolean;
+}
+
+export function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  return apiJson<AuthStatusResponse>("/api/auth/status");
+}
+
+export function loginWithPasscode(name: string, passcode: string): Promise<{ authenticated: boolean; user_name: string }> {
+  return apiJson("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ name, passcode }),
+  });
+}
+
+export function logoutSession(): Promise<{ ok: boolean }> {
+  return apiJson("/api/auth/logout", { method: "POST" });
+}
+
 export function fetchMe(): Promise<MeResponse> {
   return apiJson<MeResponse>("/api/me");
 }

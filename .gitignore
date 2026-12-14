@@ -4,3 +4,10 @@ __pycache__/
 202*_*
 Album_*
 .env
+webapp/node_modules/
+webapp/dist/
+webapp/.wrangler/
+webapp/.dev.vars
+runner/.staging/
+runner/.venv/
+.dev.vars

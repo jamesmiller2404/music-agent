@@ -1,14 +1,21 @@
 import React, { useEffect, useState } from "react";
-import { fetchMe } from "./api/client";
+import { fetchAuthStatus, fetchMe, logoutSession } from "./api/client";
 import AlbumWizard, { type AlbumLaunchSeed } from "./components/AlbumWizard";
 import DiscographyView from "./components/DiscographyView";
 import HistoryDrawer from "./components/HistoryDrawer";
+import LoginScreen from "./components/LoginScreen";
 import TrackSearchView from "./components/TrackSearchView";
 import type { DiscographyAlbum, MeResponse } from "./types";
 
 type ActiveTab = "album" | "discography" | "tracks";
 
 export default function App() {
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [authRequired, setAuthRequired] = useState(true);
+  const [authMisconfigured, setAuthMisconfigured] = useState(false);
+  const [userName, setUserName] = useState<string | null>(null);
+
   const [tab, setTab] = useState<ActiveTab>("album");
   const [me, setMe] = useState<MeResponse | null>(null);
   const [albumSeed, setAlbumSeed] = useState<AlbumLaunchSeed | null>(null);
@@ -16,13 +23,36 @@ export default function App() {
   const [allowLong, setAllowLong] = useState(false);
   const [showDebug, setShowDebug] = useState(false);
 
+  // Check authentication status once on load (never touches runner or Gemini until signed in)
   useEffect(() => {
+    fetch("/api/auth/status")
+      .then(async (r) => {
+        const data = (await r.json().catch(() => ({}))) as {
+          authenticated?: boolean;
+          auth_required?: boolean;
+          user_name?: string | null;
+          misconfigured?: boolean;
+        };
+        setAuthenticated(Boolean(data.authenticated));
+        setAuthRequired(data.auth_required !== false);
+        setAuthMisconfigured(Boolean(data.misconfigured));
+        setUserName(data.user_name || null);
+      })
+      .catch(() => {
+        setAuthenticated(false);
+      })
+      .finally(() => setAuthChecked(true));
+  }, []);
+
+  // Poll /api/me only when authenticated
+  useEffect(() => {
+    if (!authenticated) return;
     const refresh = () => {
       fetchMe()
         .then(setMe)
         .catch(() =>
           setMe((prev) => ({
-            user_email: prev?.user_email || "connecting...",
+            user_email: prev?.user_email || userName || "connecting...",
             runner: { online: false, paused: false },
           }))
         );
@@ -30,7 +60,46 @@ export default function App() {
     refresh();
     const timer = window.setInterval(refresh, 10000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [authenticated, userName]);
+
+  async function handleLogout() {
+    await logoutSession().catch(() => {});
+    setAuthenticated(false);
+    setUserName(null);
+    setMe(null);
+    setDrawerOpen(false);
+    // Re-check auth status cleanly
+    fetchAuthStatus()
+      .then((s) => {
+        setAuthenticated(s.authenticated);
+        setAuthRequired(s.auth_required);
+        setUserName(s.user_name);
+      })
+      .catch(() => {});
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="login-wrap">
+        <div className="loading-banner">
+          <span className="spinner" />
+          <span>Loading Music Agent...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authenticated) {
+    return (
+      <LoginScreen
+        misconfigured={authMisconfigured}
+        onSuccess={(name) => {
+          setUserName(name);
+          setAuthenticated(true);
+        }}
+      />
+    );
+  }
 
   const runnerOnline = Boolean(me?.runner.online);
   const runnerPaused = Boolean(me?.runner.paused);
@@ -70,6 +139,8 @@ export default function App() {
     setTab("album");
   }
 
+  const displayName = me?.user_email || userName || "User";
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -83,10 +154,15 @@ export default function App() {
             <span className={`status-dot ${statusDotClass}`} />
             {statusLabel}
           </span>
-          {me?.user_email && <span className="user-pill">{me.user_email}</span>}
+          <span className="user-pill">{displayName}</span>
           <button className="btn secondary small" type="button" onClick={() => setDrawerOpen(true)}>
             History &amp; Settings
           </button>
+          {authRequired && (
+            <button className="btn secondary small" type="button" onClick={handleLogout}>
+              Sign Out
+            </button>
+          )}
         </div>
       </header>
 
@@ -156,7 +232,7 @@ export default function App() {
       <HistoryDrawer
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        userEmail={me?.user_email || "local@dev"}
+        userEmail={displayName}
         allowLong={allowLong}
         setAllowLong={setAllowLong}
         showDebug={showDebug}
