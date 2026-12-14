@@ -23,7 +23,7 @@
     {
       "binding": "DB",
       "database_name": "music-agent-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "9c219341-9ffa-44d3-b463-13a1bccda6d3",
       "migrations_dir": "migrations"
     }
   ]
