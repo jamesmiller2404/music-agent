@@ -449,6 +449,44 @@ a:hover {
   transition: width 0.3s ease;
 }
 
+.download-summary-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+.track-progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+  color: #c7d2fe;
+  margin-top: 4px;
+}
+
+.mini-progress-bg {
+  width: 100%;
+  max-width: 320px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-top: 5px;
+}
+
+.mini-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #818cf8, #22c55e);
+  transition: width 0.25s ease;
+}
+
 .disco-list {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));

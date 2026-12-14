@@ -50,7 +50,7 @@ export default function TrackSearchView({
     void poll();
     const t = window.setInterval(() => {
       if (active) void poll();
-    }, 1500);
+    }, 800);
     return () => {
       active = false;
       window.clearInterval(t);
@@ -230,47 +230,132 @@ export default function TrackSearchView({
             </>
           )}
 
-          {jobState && (
-            <div style={{ marginTop: 14 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                <strong>
-                  Download Progress: {jobState.completed_tracks}/{jobState.total_tracks} ({jobState.status.toUpperCase()})
-                </strong>
-                {jobState.zip_ready && (
-                  <a className="btn success small" href={getJobDownloadUrl(jobState.job_id)}>
-                    ⬇ Download All (.zip)
-                  </a>
-                )}
-              </div>
-              <div className="progress-bar-bg">
-                <div
-                  className="progress-bar-fill"
-                  style={{
-                    width: `${
-                      jobState.total_tracks > 0
-                        ? Math.round((jobState.completed_tracks / jobState.total_tracks) * 100)
-                        : 0
-                    }%`,
-                  }}
-                />
-              </div>
-              <div className="track-list">
-                {jobState.tracks.map((t) => (
-                  <div key={t.index} className="track-row">
-                    <span>{t.title}</span>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span className={`badge ${t.status === "done" ? "official" : ""}`}>{t.status}</span>
-                      {t.status === "done" && (
-                        <a className="btn secondary small" href={getJobDownloadUrl(jobState.job_id, t.index)}>
-                          ⬇ MP3
-                        </a>
-                      )}
-                    </div>
+          {jobState && (() => {
+            const overallPct =
+              jobState.overall_percent !== undefined
+                ? jobState.overall_percent
+                : jobState.total_tracks > 0
+                  ? Math.round((jobState.completed_tracks / jobState.total_tracks) * 100)
+                  : 0;
+            const activeTrack = jobState.tracks.find((t) => t.status === "downloading");
+            return (
+              <div style={{ marginTop: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <div>
+                    <strong>
+                      Download Progress: {jobState.completed_tracks}/{jobState.total_tracks} · {overallPct.toFixed(0)}% (
+                      {jobState.stage === "zipping" ? "PACKAGING ZIP" : jobState.status.toUpperCase()})
+                    </strong>
+                    {jobState.total_downloaded_mb ? (
+                      <div className="muted" style={{ fontSize: "0.82rem" }}>
+                        {jobState.total_downloaded_mb.toFixed(2)} MB downloaded
+                      </div>
+                    ) : null}
                   </div>
-                ))}
+                  {jobState.zip_ready && (
+                    <a className="btn success small" href={getJobDownloadUrl(jobState.job_id)}>
+                      ⬇ Download All (.zip{jobState.zip_size_mb ? ` · ${jobState.zip_size_mb.toFixed(1)} MB` : ""})
+                    </a>
+                  )}
+                </div>
+
+                <div className="progress-bar-bg">
+                  <div className="progress-bar-fill" style={{ width: `${overallPct}%` }} />
+                </div>
+
+                {(jobState.status === "queued" || jobState.status === "running") && (
+                  <div className="loading-banner" role="status" aria-live="polite" style={{ marginTop: 0 }}>
+                    <span className="spinner" />
+                    <span>
+                      {jobState.status === "queued" && "Queued on host PC..."}
+                      {jobState.stage === "zipping" && "Packaging MP3s into .zip..."}
+                      {jobState.status === "running" && jobState.stage !== "zipping" && activeTrack && (
+                        <>
+                          <strong>{activeTrack.title}</strong> —{" "}
+                          {activeTrack.stage === "downloading" ? (
+                            <>
+                              <strong>{(activeTrack.percent ?? 0).toFixed(1)}%</strong> ·{" "}
+                              {(activeTrack.downloaded_mb ?? 0).toFixed(2)}
+                              {activeTrack.total_mb ? ` / ${activeTrack.total_mb.toFixed(2)} MB` : " MB"}
+                              {activeTrack.speed_mbps ? ` · ${activeTrack.speed_mbps.toFixed(2)} MB/s` : ""}
+                              {activeTrack.eta_sec !== null && activeTrack.eta_sec !== undefined
+                                ? ` · ETA ${activeTrack.eta_sec}s`
+                                : ""}
+                            </>
+                          ) : activeTrack.stage === "converting" ? (
+                            "Converting to 192 kbps MP3..."
+                          ) : (
+                            "Embedding tags & artwork..."
+                          )}
+                        </>
+                      )}
+                    </span>
+                  </div>
+                )}
+
+                <div className="track-list">
+                  {jobState.tracks.map((t) => {
+                    const isActive = t.status === "downloading";
+                    return (
+                      <div key={t.index} className="track-row">
+                        <div style={{ flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            {isActive && <span className="spinner sm" />}
+                            <span>{t.title}</span>
+                          </div>
+                          {isActive && (
+                            <>
+                              <div className="track-progress-meta">
+                                {t.stage === "downloading" ? (
+                                  <>
+                                    <strong>{(t.percent ?? 0).toFixed(1)}%</strong>
+                                    <span>
+                                      {(t.downloaded_mb ?? 0).toFixed(2)}
+                                      {t.total_mb ? ` / ${t.total_mb.toFixed(2)} MB` : " MB"}
+                                    </span>
+                                    {t.speed_mbps ? <span>{t.speed_mbps.toFixed(2)} MB/s</span> : null}
+                                    {t.eta_sec !== null && t.eta_sec !== undefined ? <span>ETA {t.eta_sec}s</span> : null}
+                                  </>
+                                ) : (
+                                  <span>{t.stage === "converting" ? "Converting MP3..." : "Embedding artwork..."}</span>
+                                )}
+                              </div>
+                              <div className="mini-progress-bg">
+                                <div className="mini-progress-fill" style={{ width: `${Math.min(100, t.percent ?? 0)}%` }} />
+                              </div>
+                            </>
+                          )}
+                          {t.status === "done" && t.file_size_mb ? (
+                            <div className="muted" style={{ fontSize: "0.78rem", marginTop: 2 }}>
+                              {t.file_size_mb.toFixed(2)} MB
+                            </div>
+                          ) : null}
+                        </div>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          <span
+                            className={`badge ${
+                              t.status === "done" ? "official" : isActive ? "warn" : ""
+                            }`}
+                          >
+                            {isActive
+                              ? t.stage === "downloading"
+                                ? `${(t.percent ?? 0).toFixed(0)}%`
+                                : t.stage || "working"
+                              : t.status}
+                          </span>
+                          {t.status === "done" && (
+                            <a className="btn secondary small" href={getJobDownloadUrl(jobState.job_id, t.index)}>
+                              ⬇ MP3
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {showDebug && result.raw_candidates && (
             <details style={{ marginTop: 14 }}>

@@ -116,25 +116,38 @@ export interface TrackSearchResponse {
   raw_candidates?: YouTubeCandidate[];
 }
 
+export interface JobTrackState {
+  index: number;
+  track: number | null;
+  title: string;
+  artist: string | null;
+  album: string | null;
+  status: "queued" | "downloading" | "done" | "failed";
+  stage?: "queued" | "downloading" | "converting" | "tagging" | "embedding_cover" | "done" | "failed";
+  percent?: number;
+  downloaded_mb?: number;
+  total_mb?: number | null;
+  speed_mbps?: number | null;
+  eta_sec?: number | null;
+  file_size_mb?: number | null;
+  filename: string | null;
+  downloaded_video_id: string | null;
+  error: string | null;
+}
+
 export interface JobStateResponse {
   job_id: string;
   album_label: string;
   status: "queued" | "running" | "completed" | "failed";
+  stage?: string;
   total_tracks: number;
   completed_tracks: number;
+  overall_percent?: number;
+  total_downloaded_mb?: number;
   zip_ready: boolean;
   zip_filename: string | null;
-  tracks: Array<{
-    index: number;
-    track: number | null;
-    title: string;
-    artist: string | null;
-    album: string | null;
-    status: "queued" | "downloading" | "done" | "failed";
-    filename: string | null;
-    downloaded_video_id: string | null;
-    error: string | null;
-  }>;
+  zip_size_mb?: number | null;
+  tracks: JobTrackState[];
 }
 
 export interface HistoryItem {
