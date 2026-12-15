@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   createDownloadJob,
   fetchAlbumEditions,
@@ -57,7 +57,26 @@ export default function AlbumWizard({
   const [jobState, setJobState] = useState<JobStateResponse | null>(null);
 
   const [loadingMsg, setLoadingMsg] = useState<string | null>(null);
+  const [canCancelLoading, setCanCancelLoading] = useState(false);
+  const [cancelledNotice, setCancelledNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestAbortRef.current?.abort();
+    };
+  }, []);
+
+  function handleCancelRequest() {
+    if (requestAbortRef.current) {
+      requestAbortRef.current.abort();
+      requestAbortRef.current = null;
+    }
+    setLoadingMsg(null);
+    setCanCancelLoading(false);
+    setCancelledNotice(true);
+  }
 
   // Triggered when jumping here from Discography or Track Search banner
   useEffect(() => {
@@ -110,21 +129,38 @@ export default function AlbumWizard({
   ) {
     const clean = searchText.trim();
     if (!clean) return;
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
     setError(null);
+    setCancelledNotice(false);
+    setCanCancelLoading(true);
     setLoadingMsg("Searching MusicBrainz & iTunes for verified editions...");
     try {
-      const data = await fetchAlbumEditions({
-        query: clean,
-        conversation: conv,
-        preselected_rg_id: preselectedRgId || null,
-        preselected_artist: preselectedArtist || null,
-      });
+      const data = await fetchAlbumEditions(
+        {
+          query: clean,
+          conversation: conv,
+          preselected_rg_id: preselectedRgId || null,
+          preselected_artist: preselectedArtist || null,
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setEditionsData(data);
       setStep(1);
     } catch (e) {
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) {
+        return;
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingMsg(null);
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+        setLoadingMsg(null);
+        setCanCancelLoading(false);
+      }
     }
   }
 
@@ -155,17 +191,31 @@ export default function AlbumWizard({
   }
 
   async function handleSelectEdition(option: DbEditionOption) {
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
     setError(null);
+    setCancelledNotice(false);
+    setCanCancelLoading(true);
     setLoadingMsg(`Loading official tracklist from ${option.source}...`);
     try {
-      const data = await fetchAlbumTracklist(option);
+      const data = await fetchAlbumTracklist(option, controller.signal);
+      if (controller.signal.aborted) return;
       setTracklist(data);
       setSelectedTracks(new Set(data.tracks.map((t) => t.track)));
       setStep(2);
     } catch (e) {
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) {
+        return;
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingMsg(null);
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+        setLoadingMsg(null);
+        setCanCancelLoading(false);
+      }
     }
   }
 
@@ -176,10 +226,17 @@ export default function AlbumWizard({
       setError("Select at least one track.");
       return;
     }
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
     setError(null);
+    setCancelledNotice(false);
+    setCanCancelLoading(true);
     setLoadingMsg(`Searching YouTube & verifying ${subset.length} tracks with Gemini...`);
     try {
-      const res = await matchAlbumTracks({ ...tracklist, tracks: subset }, ignoreHistory);
+      const res = await matchAlbumTracks({ ...tracklist, tracks: subset }, ignoreHistory, controller.signal);
+      if (controller.signal.aborted) return;
       setMatchResult(res);
       const initialChoices: Record<number, string> = {};
       const initialSkipped = new Set<number>();
@@ -195,9 +252,16 @@ export default function AlbumWizard({
       setSkippedTracks(initialSkipped);
       setStep(3);
     } catch (e) {
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) {
+        return;
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingMsg(null);
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+        setLoadingMsg(null);
+        setCanCancelLoading(false);
+      }
     }
   }
 
@@ -318,10 +382,25 @@ export default function AlbumWizard({
 
       {error && <div className="banner error">{error}</div>}
       {loadingMsg && (
-        <div className="loading-banner" role="status" aria-live="polite">
-          <span className="spinner" />
-          <span>{loadingMsg}</span>
+        <div
+          className="loading-banner"
+          role="status"
+          aria-live="polite"
+          style={{ justifyContent: "space-between", flexWrap: "wrap" }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 12 }}>
+            <span className="spinner" />
+            <span>{loadingMsg}</span>
+          </span>
+          {canCancelLoading && (
+            <button className="btn danger small" type="button" onClick={handleCancelRequest}>
+              Cancel
+            </button>
+          )}
         </div>
+      )}
+      {cancelledNotice && !loadingMsg && (
+        <div className="banner info">Search cancelled.</div>
       )}
 
       {/* STEP 1: Album Search & Edition Clarification */}

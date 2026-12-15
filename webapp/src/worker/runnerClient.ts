@@ -124,6 +124,35 @@ export async function reportActivityToRunner(
   }
 }
 
+export async function reportGeminiUsageToRunner(
+  env: MusicAgentEnv,
+  userEmail: string,
+  telemetry: ClientTelemetry,
+  usage: {
+    model: string;
+    task: string;
+    prompt_tokens: number;
+    output_tokens: number;
+    thought_tokens: number;
+    total_tokens: number;
+    rate_limited?: boolean;
+  }
+): Promise<void> {
+  try {
+    await callRunner(env, "/gemini-usage", {
+      method: "POST",
+      userEmail,
+      telemetry,
+      body: {
+        user_email: userEmail,
+        ...usage,
+      },
+    });
+  } catch {
+    // Non-blocking: ignore if host PC is offline
+  }
+}
+
 export async function getRunnerHealth(env: MusicAgentEnv, userEmail: string): Promise<RunnerHealth> {
   try {
     const resp = await callRunner(env, "/health", { method: "GET", userEmail });

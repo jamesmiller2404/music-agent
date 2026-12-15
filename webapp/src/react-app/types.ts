@@ -86,6 +86,7 @@ export interface YouTubeCandidate {
   channel: string;
   views: number | null;
   duration: number | null;
+  upload_date?: string | null;
   url: string;
   auth_tier?: number;
 }

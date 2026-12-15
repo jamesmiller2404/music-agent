@@ -63,32 +63,42 @@ export function fetchMe(): Promise<MeResponse> {
   return apiJson<MeResponse>("/api/me");
 }
 
-export function fetchDiscography(query: string): Promise<DiscographyResponse> {
-  return apiJson<DiscographyResponse>(`/api/discography?q=${encodeURIComponent(query)}`);
+export function fetchDiscography(query: string, signal?: AbortSignal): Promise<DiscographyResponse> {
+  return apiJson<DiscographyResponse>(`/api/discography?q=${encodeURIComponent(query)}`, { signal });
 }
 
-export function fetchAlbumEditions(payload: {
-  query: string;
-  conversation?: ConversationTurn[];
-  preselected_rg_id?: string | null;
-  preselected_artist?: string | null;
-}): Promise<EditionsResponse> {
+export function fetchAlbumEditions(
+  payload: {
+    query: string;
+    conversation?: ConversationTurn[];
+    preselected_rg_id?: string | null;
+    preselected_artist?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<EditionsResponse> {
   return apiJson<EditionsResponse>("/api/album/editions", {
     method: "POST",
+    signal,
     body: JSON.stringify(payload),
   });
 }
 
-export function fetchAlbumTracklist(option: DbEditionOption): Promise<VerifiedTracklist> {
+export function fetchAlbumTracklist(option: DbEditionOption, signal?: AbortSignal): Promise<VerifiedTracklist> {
   return apiJson<VerifiedTracklist>("/api/album/tracklist", {
     method: "POST",
+    signal,
     body: JSON.stringify(option),
   });
 }
 
-export function matchAlbumTracks(album: VerifiedTracklist, ignoreHistory: boolean): Promise<AlbumMatchResponse> {
+export function matchAlbumTracks(
+  album: VerifiedTracklist,
+  ignoreHistory: boolean,
+  signal?: AbortSignal
+): Promise<AlbumMatchResponse> {
   return apiJson<AlbumMatchResponse>("/api/album/match", {
     method: "POST",
+    signal,
     body: JSON.stringify({ album, ignore_history: ignoreHistory }),
   });
 }
@@ -96,11 +106,23 @@ export function matchAlbumTracks(album: VerifiedTracklist, ignoreHistory: boolea
 export function searchCuratedTracks(
   query: string,
   number: number,
-  ignoreHistory: boolean
+  ignoreHistory: boolean,
+  rawMode = false,
+  dateFrom?: string,
+  dateTo?: string,
+  signal?: AbortSignal
 ): Promise<TrackSearchResponse> {
   return apiJson<TrackSearchResponse>("/api/search/tracks", {
     method: "POST",
-    body: JSON.stringify({ query, number, ignore_history: ignoreHistory }),
+    signal,
+    body: JSON.stringify({
+      query,
+      number,
+      ignore_history: ignoreHistory,
+      raw: rawMode,
+      date_from: dateFrom || null,
+      date_to: dateTo || null,
+    }),
   });
 }
 
@@ -158,4 +180,16 @@ export function formatViews(views: number | null | undefined): string {
   if (views >= 1_000_000) return `${(views / 1_000_000).toFixed(1)}M views`;
   if (views >= 1_000) return `${(views / 1_000).toFixed(1)}K views`;
   return `${views} views`;
+}
+
+export function formatUploadDate(isoDate: string | null | undefined): string {
+  if (!isoDate) return "";
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate.trim());
+  if (!m) return isoDate;
+  const year = Number(m[1]);
+  const monthIdx = Number(m[2]) - 1;
+  const day = Number(m[3]);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  if (monthIdx < 0 || monthIdx > 11) return isoDate;
+  return `${months[monthIdx]} ${day}, ${year}`;
 }

@@ -1,8 +1,8 @@
 import {
+  FULL_ALBUM_KEYWORDS_RE,
   MODEL_NAME,
   formatDuration,
   formatViews,
-  isLikelyFullAlbumVideo,
   normalizeTitleKey,
   sleep,
 } from "./utils";
@@ -19,9 +19,21 @@ export interface YouTubeCandidate {
   channel: string;
   views: number | null;
   duration: number | null;
+  upload_date?: string | null;
   url: string;
   auth_tier?: number;
 }
+
+export interface GeminiUsageReport {
+  model: string;
+  prompt_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  rate_limited?: boolean;
+}
+
+export type GeminiUsageCallback = (usage: GeminiUsageReport) => void;
 
 interface GeminiResponse {
   candidates?: Array<{
@@ -29,13 +41,24 @@ interface GeminiResponse {
       parts?: Array<{ text?: string; thought?: boolean }>;
     };
   }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    totalTokenCount?: number;
+  };
   error?: { code?: number; message?: string; status?: string };
 }
 
 export async function callGeminiJson<T>(
   apiKey: string,
   prompt: string,
-  options?: { temperature?: number; maxOutputTokens?: number; retries?: number }
+  options?: {
+    temperature?: number;
+    maxOutputTokens?: number;
+    retries?: number;
+    onUsage?: GeminiUsageCallback;
+  }
 ): Promise<{ data: T | null; quotaExceeded?: boolean; error?: string }> {
   const temperature = options?.temperature ?? 0.15;
   const maxOutputTokens = options?.maxOutputTokens ?? 2048;
@@ -56,11 +79,20 @@ export async function callGeminiJson<T>(
             responseMimeType: "application/json",
             temperature,
             maxOutputTokens,
+            thinkingConfig: { thinkingLevel: "minimal" },
           },
         }),
       });
 
       if (resp.status === 429) {
+        options?.onUsage?.({
+          model: MODEL_NAME,
+          prompt_tokens: 0,
+          output_tokens: 0,
+          thought_tokens: 0,
+          total_tokens: 0,
+          rate_limited: true,
+        });
         return { data: null, quotaExceeded: true, error: "Gemini API quota exceeded." };
       }
 
@@ -68,6 +100,14 @@ export async function callGeminiJson<T>(
       if (!resp.ok) {
         const msg = json.error?.message || `HTTP ${resp.status}`;
         if (msg.toLowerCase().includes("quota")) {
+          options?.onUsage?.({
+            model: MODEL_NAME,
+            prompt_tokens: 0,
+            output_tokens: 0,
+            thought_tokens: 0,
+            total_tokens: 0,
+            rate_limited: true,
+          });
           return { data: null, quotaExceeded: true, error: msg };
         }
         if (attempt < retries - 1) {
@@ -75,6 +115,21 @@ export async function callGeminiJson<T>(
           continue;
         }
         return { data: null, error: msg };
+      }
+
+      const um = json.usageMetadata;
+      if (um) {
+        const pTok = Number(um.promptTokenCount || 0);
+        const oTok = Number(um.candidatesTokenCount || 0);
+        const tTok = Number(um.thoughtsTokenCount || 0);
+        const tot = Number(um.totalTokenCount || pTok + oTok + tTok);
+        options?.onUsage?.({
+          model: MODEL_NAME,
+          prompt_tokens: pTok,
+          output_tokens: oTok,
+          thought_tokens: tTok,
+          total_tokens: tot,
+        });
       }
 
       const parts = json.candidates?.[0]?.content?.parts || [];
@@ -104,7 +159,8 @@ export async function callGeminiJson<T>(
 export async function askAiToParseAlbumQuery(
   apiKey: string,
   rawQuery: string,
-  conversationHistory: ConversationTurn[] = []
+  conversationHistory: ConversationTurn[] = [],
+  onUsage?: GeminiUsageCallback
 ): Promise<{
   album_search: string;
   artist_search: string | null;
@@ -141,7 +197,7 @@ export async function askAiToParseAlbumQuery(
     artist_search?: string | null;
     alternate_queries?: string[];
     edition_preference?: string | null;
-  }>(apiKey, prompt, { temperature: 0.1, maxOutputTokens: 512 });
+  }>(apiKey, prompt, { temperature: 0.1, maxOutputTokens: 512, onUsage });
 
   if (res.data?.album_search) {
     return {
@@ -161,7 +217,8 @@ export async function askAiToParseAlbumQuery(
 
 export async function askAiToResolveArtistName(
   apiKey: string,
-  rawQuery: string
+  rawQuery: string,
+  onUsage?: GeminiUsageCallback
 ): Promise<{ artist_name: string; note: string | null }> {
   const prompt = `
     The user wants to browse the official discography for: "${rawQuery}".
@@ -177,6 +234,7 @@ export async function askAiToResolveArtistName(
   const res = await callGeminiJson<{ artist_name?: string; note?: string | null }>(apiKey, prompt, {
     temperature: 0.1,
     maxOutputTokens: 256,
+    onUsage,
   });
   return {
     artist_name: res.data?.artist_name || rawQuery,
@@ -188,7 +246,8 @@ export async function askAiToCurateDbEditions(
   apiKey: string,
   albumQuery: string,
   dbEditions: DbEditionOption[],
-  conversationHistory: ConversationTurn[] = []
+  conversationHistory: ConversationTurn[] = [],
+  onUsage?: GeminiUsageCallback
 ): Promise<{
   clarifying_question: string | null;
   options: DbEditionOption[];
@@ -254,7 +313,7 @@ export async function askAiToCurateDbEditions(
       notes?: string;
       search_qualifier?: string;
     }>;
-  }>(apiKey, prompt, { temperature: 0.1, maxOutputTokens: 2048 });
+  }>(apiKey, prompt, { temperature: 0.1, maxOutputTokens: 2048, onUsage });
 
   const dbById = new Map(dbEditions.map((e) => [e.option_id, e]));
   const presented: DbEditionOption[] = [];
@@ -302,7 +361,8 @@ export async function askAiToMatchAlbumTracks(
     duration_sec: number | null;
     candidates: YouTubeCandidate[];
   }>,
-  alreadyUsedIds: Set<string>
+  alreadyUsedIds: Set<string>,
+  onUsage?: GeminiUsageCallback
 ): Promise<Map<string, { selected_ids: string[]; confidence?: string; reason?: string }>> {
   const payload = batchEntries.map((entry) => ({
     track: entry.track,
@@ -354,7 +414,7 @@ export async function askAiToMatchAlbumTracks(
 
   const res = await callGeminiJson<{
     matches?: Array<{ track?: number | string; selected_ids?: string[]; confidence?: string; reason?: string }>;
-  }>(apiKey, prompt, { temperature: 0.1, maxOutputTokens: 2048 });
+  }>(apiKey, prompt, { temperature: 0.1, maxOutputTokens: 2048, onUsage });
 
   const resultMap = new Map<string, { selected_ids: string[]; confidence?: string; reason?: string }>();
   if (Array.isArray(res.data?.matches)) {
@@ -374,7 +434,8 @@ export async function askAiToMatchAlbumTracks(
 export async function askAiToPickBestFullAlbum(
   apiKey: string,
   albumData: VerifiedTracklist,
-  fullAlbumCandidates: YouTubeCandidate[]
+  fullAlbumCandidates: YouTubeCandidate[],
+  onUsage?: GeminiUsageCallback
 ): Promise<{ best: YouTubeCandidate; reason: string }> {
   const compact = fullAlbumCandidates.slice(0, 10).map((c) => ({
     id: c.id,
@@ -403,6 +464,7 @@ export async function askAiToPickBestFullAlbum(
   const res = await callGeminiJson<{ best_id?: string | null; reason?: string }>(apiKey, prompt, {
     temperature: 0.1,
     maxOutputTokens: 512,
+    onUsage,
   });
 
   if (res.data?.best_id) {
@@ -418,7 +480,8 @@ export async function askAiToFilterTracks(
   apiKey: string,
   candidates: YouTubeCandidate[],
   userIntent: string,
-  targetAmount: number
+  targetAmount: number,
+  onUsage?: GeminiUsageCallback
 ): Promise<{
   looks_like_album: boolean;
   album_suggestion: string | null;
@@ -430,36 +493,31 @@ export async function askAiToFilterTracks(
     title: c.title,
     channel: c.channel,
     views: c.views,
-    duration_sec: c.duration,
-    duration_str: formatDuration(c.duration),
-    url: c.url,
+    dur: formatDuration(c.duration),
+    ...(c.upload_date ? { date: c.upload_date } : {}),
   }));
 
   const prompt = `
-    The user wants music matching this intent: "${userIntent}".
-    Here is a JSON list of YouTube search results:
-    ${JSON.stringify(compact, null, 2)}
+    The user wants YouTube audio (music, songs, interviews, news segments, podcasts, documentaries, speeches, mixes, etc.) matching: "${userIntent}".
+    Candidates JSON:
+    ${JSON.stringify(compact)}
 
-    CRITICAL CURATION & DEDUPLICATION RULES:
-    1. Evaluate titles, channels, views, and durations. Filter out live streams, irrelevant covers, tutorials, reactions, movie trailers/scenes, or low-quality uploads.
-    2. Prioritize official audio, "Topic" channels, official artist/composer/label channels, and high-view trusted uploads.
-    3. STRICT DEDUPLICATION: NEVER select two URLs that represent the same song, the same soundtrack, or the same full-album compilation — EVEN IF uploaded by different channels with slightly different titles or durations.
-    4. FULL SOUNDTRACK / FULL ALBUM DUPLICATES: If multiple results are long (30-90+ minute) uploads of the same full album or soundtrack (e.g., Dune 74-min soundtrack), collapse ALL of them and return AT MOST ONE. Do NOT fill up to ${targetAmount} tracks with duplicate copies!
-    5. Determine whether the user's intent looks like they are searching for a specific album or soundtrack.
+    RULES:
+    1. Return up to ${targetAmount} DISTINCT, relevant results matching "${userIntent}".
+    2. DO NOT restrict to music only — keep relevant TV/news segments (e.g. "60 Minutes"), interviews, podcasts, lectures, or mixes!
+    3. Filter out only ongoing 24/7 livestreams, off-topic spam, or low-quality reaction re-uploads when official/original uploads exist.
+    4. Prioritize official channels (broadcast/news/Artist/Topic/podcast/label) and high-view trusted uploads.
+    5. STRICT DEDUPLICATION: Never pick two IDs for the EXACT SAME song, episode/interview, or multiple copies of the SAME full album/soundtrack.
+    6. DISTINCT LONG VIDEOS ARE ALLOWED: Multiple DIFFERENT episodes, interviews, documentaries, or mixes are NOT duplicates — include up to ${targetAmount}.
+    7. Set "is_full_album": true ONLY for full music albums or full film soundtrack compilations.
+    8. Set "looks_like_album": true ONLY if the query looks like a specific music album or film soundtrack.
 
-    Return ONLY a raw JSON object:
+    Return ONLY raw JSON:
     {
-      "looks_like_album": true,
-      "album_suggestion": "Suggested Official Album/Soundtrack Name by Artist (or null)",
-      "dedup_note": "Brief 1-sentence note if duplicate uploads or full-album copies were collapsed, otherwise null",
-      "selected": [
-        {
-          "id": "exact video id from input",
-          "url": "exact url from input",
-          "is_full_album": false,
-          "reason": "Brief reason this upload was chosen"
-        }
-      ]
+      "looks_like_album": false,
+      "album_suggestion": "Official Album/Soundtrack Name or null",
+      "dedup_note": "Brief note if duplicates collapsed, else null",
+      "selected": [{"id": "exact_id", "is_full_album": false, "reason": "short note"}]
     }
   `;
 
@@ -468,7 +526,7 @@ export async function askAiToFilterTracks(
     album_suggestion?: string | null;
     dedup_note?: string | null;
     selected?: Array<{ id?: string; url?: string; is_full_album?: boolean; reason?: string }>;
-  }>(apiKey, prompt, { temperature: 0.15, maxOutputTokens: 2048 });
+  }>(apiKey, prompt, { temperature: 0.1, maxOutputTokens: 1024, onUsage });
 
   const byId = new Map(candidates.map((c) => [c.id, c]));
   const byUrl = new Map(candidates.map((c) => [c.url, c]));
@@ -478,7 +536,7 @@ export async function askAiToFilterTracks(
     const seenKeys = new Set<string>();
     let fullTaken = false;
     for (const c of candidates) {
-      const isFull = isLikelyFullAlbumVideo(c.title, c.duration);
+      const isFull = FULL_ALBUM_KEYWORDS_RE.test(c.title || "");
       if (isFull && fullTaken) continue;
       const key = normalizeTitleKey(c.title);
       if (key && seenKeys.has(key)) continue;
@@ -503,7 +561,8 @@ export async function askAiToFilterTracks(
   for (const item of res.data.selected) {
     const cand = (item.id && byId.get(item.id)) || (item.url && byUrl.get(item.url));
     if (!cand || seenIds.has(cand.id)) continue;
-    const isFull = Boolean(item.is_full_album) || isLikelyFullAlbumVideo(cand.title, cand.duration);
+    // Only cap actual full-album/soundtrack compilations at 1, not distinct long interviews/podcasts/mixes
+    const isFull = Boolean(item.is_full_album) || FULL_ALBUM_KEYWORDS_RE.test(cand.title || "");
     const key = normalizeTitleKey(cand.title);
     if (key && seenKeys.has(key)) continue;
     if (isFull && fullCount >= 1) continue;

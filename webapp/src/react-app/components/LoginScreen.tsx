@@ -16,7 +16,7 @@ export default function LoginScreen({ misconfigured, onSuccess }: LoginScreenPro
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!name.trim() || !passcode.trim()) {
-      setError("Please enter both your name and the invite passcode.");
+      setError("Please enter both your name and passcode.");
       return;
     }
     setError(null);
@@ -36,10 +36,10 @@ export default function LoginScreen({ misconfigured, onSuccess }: LoginScreenPro
       <div className="card login-card">
         <div className="brand" style={{ justifyContent: "center", fontSize: "1.35rem", marginBottom: 8 }}>
           <span className="brand-dot" />
-          <span>Music Agent</span>
+          <span>YT Search Agent</span>
         </div>
         <p className="muted" style={{ textAlign: "center", marginTop: 0, marginBottom: 20 }}>
-          Private family &amp; friends music library. Enter your name and invite passcode to continue.
+          Enter your name and passcode to continue.
         </p>
 
         {misconfigured && (
@@ -69,7 +69,7 @@ export default function LoginScreen({ misconfigured, onSuccess }: LoginScreenPro
 
           <div>
             <label className="field-label" htmlFor="login-passcode">
-              Invite Passcode
+              Passcode
             </label>
             <div style={{ display: "flex", gap: 8 }}>
               <input
@@ -77,7 +77,7 @@ export default function LoginScreen({ misconfigured, onSuccess }: LoginScreenPro
                 type={showPass ? "text" : "password"}
                 className="input"
                 style={{ width: "100%", minWidth: 0 }}
-                placeholder="Enter invite passcode"
+                placeholder="Enter passcode"
                 value={passcode}
                 onChange={(e) => setPasscode(e.target.value)}
                 autoComplete="current-password"

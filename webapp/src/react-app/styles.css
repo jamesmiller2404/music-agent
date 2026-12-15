@@ -545,3 +545,211 @@ pre.debug-json {
   color: #cbd5e1;
   margin-bottom: 6px;
 }
+
+.track-search-controls {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.date-filter-panel {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(11, 15, 23, 0.55);
+  border: 1px solid var(--border);
+}
+
+.date-filter-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.date-chips {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.date-chip {
+  padding: 7px 12px;
+  min-height: 36px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.date-chip:hover {
+  color: var(--text);
+  border-color: #475569;
+}
+
+.date-chip.active {
+  background: rgba(99, 102, 241, 0.25);
+  border-color: var(--accent);
+  color: #e0e7ff;
+}
+
+.date-range-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.date-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.date-field-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.date-input {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.92rem;
+  font-family: inherit;
+  color-scheme: dark;
+}
+
+.date-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.track-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 4px;
+}
+
+.track-date-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  color: #c7d2fe;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.track-left input[type="checkbox"] {
+  width: 19px;
+  height: 19px;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+
+@media (max-width: 640px) {
+  .app-shell {
+    padding: 12px 10px 56px;
+  }
+
+  .topbar {
+    padding: 12px;
+  }
+
+  .card {
+    padding: 14px;
+  }
+
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .tab-btn {
+    padding: 10px 8px;
+    font-size: 0.82rem;
+    text-align: center;
+  }
+
+  /* 16px prevents iOS Safari automatic zoom when tapping inputs */
+  .input,
+  .select,
+  .date-input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+
+  .track-search-form {
+    flex-direction: column;
+  }
+
+  .track-search-form .input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .track-search-controls {
+    width: 100%;
+  }
+
+  .track-search-controls .select {
+    flex: 0 0 auto;
+  }
+
+  .track-search-controls .btn {
+    flex: 1;
+    justify-content: center;
+    min-height: 44px;
+  }
+
+  .date-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .date-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .date-chip {
+    flex: 0 0 auto;
+    min-height: 40px;
+  }
+
+  .track-left {
+    min-width: 0;
+    align-items: flex-start;
+  }
+
+  .track-left input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+    margin-top: 2px;
+  }
+}
+
+@media (max-width: 390px) {
+  .date-range-grid {
+    grid-template-columns: 1fr;
+  }
+}

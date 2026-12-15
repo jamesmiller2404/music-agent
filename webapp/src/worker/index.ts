@@ -25,6 +25,7 @@ import {
   extractClientTelemetry,
   getRunnerHealth,
   reportActivityToRunner,
+  reportGeminiUsageToRunner,
 } from "./runnerClient";
 import {
   ALBUM_TRACK_BATCH_SIZE,
@@ -32,6 +33,7 @@ import {
   getChannelAuthenticityTier,
   isLikelyFullAlbumVideo,
   isNonOfficialJunk,
+  normalizeTitleKey,
   titleMatchesTrack,
 } from "./services/utils";
 import {
@@ -57,6 +59,7 @@ import {
   askAiToPickBestFullAlbum,
   askAiToResolveArtistName,
   type ConversationTurn,
+  type GeminiUsageCallback,
   type YouTubeCandidate,
 } from "./services/gemini";
 
@@ -210,7 +213,12 @@ app.get("/api/discography", async (c) => {
     reportActivityToRunner(c.env, email, telemetry, "Discography Lookup", q, "MusicBrainz / iTunes")
   );
 
-  const resolved = await askAiToResolveArtistName(c.env.GEMINI_API_KEY, q);
+  const onUsage: GeminiUsageCallback = (u) => {
+    c.executionCtx.waitUntil(
+      reportGeminiUsageToRunner(c.env, email, telemetry, { ...u, task: `Discography (${q})` })
+    );
+  };
+  const resolved = await askAiToResolveArtistName(c.env.GEMINI_API_KEY, q, onUsage);
   const artistSearch = resolved.artist_name || q;
 
   const mb = new MbRateLimiter();
@@ -253,6 +261,10 @@ app.post("/api/album/editions", async (c) => {
     reportActivityToRunner(c.env, email, telemetry, "Album Editions Search", searchSummary, "MusicBrainz / iTunes + Gemini")
   );
 
+  const makeUsage = (task: string): GeminiUsageCallback => (u) => {
+    c.executionCtx.waitUntil(reportGeminiUsageToRunner(c.env, email, telemetry, { ...u, task }));
+  };
+
   const parsed =
     body.preselected_rg_id && conversation.length === 0
       ? {
@@ -261,7 +273,7 @@ app.post("/api/album/editions", async (c) => {
           alternate_queries: [] as string[],
           edition_preference: null,
         }
-      : await askAiToParseAlbumQuery(c.env.GEMINI_API_KEY, query, conversation);
+      : await askAiToParseAlbumQuery(c.env.GEMINI_API_KEY, query, conversation, makeUsage("Parse Album Query"));
 
   const mb = new MbRateLimiter();
   const dbEditions: DbEditionOption[] = [];
@@ -338,7 +350,13 @@ app.post("/api/album/editions", async (c) => {
     });
   }
 
-  const curated = await askAiToCurateDbEditions(c.env.GEMINI_API_KEY, query, dbEditions, conversation);
+  const curated = await askAiToCurateDbEditions(
+    c.env.GEMINI_API_KEY,
+    query,
+    dbEditions,
+    conversation,
+    makeUsage("Organize Album Editions")
+  );
   return c.json({
     parsed,
     clarifying_question: curated.clarifying_question,
@@ -526,9 +544,19 @@ app.post("/api/album/match", async (c) => {
   const aiMatches = new Map<string, { selected_ids: string[]; confidence?: string; reason?: string }>();
   const usedIds = new Set<string>();
 
+  const makeMatchUsage = (task: string): GeminiUsageCallback => (u) => {
+    c.executionCtx.waitUntil(reportGeminiUsageToRunner(c.env, email, telemetry, { ...u, task }));
+  };
+
   for (let i = 0; i < entriesWithCands.length; i += ALBUM_TRACK_BATCH_SIZE) {
     const batch = entriesWithCands.slice(i, i + ALBUM_TRACK_BATCH_SIZE);
-    const batchMap = await askAiToMatchAlbumTracks(c.env.GEMINI_API_KEY, albumData, batch, usedIds);
+    const batchMap = await askAiToMatchAlbumTracks(
+      c.env.GEMINI_API_KEY,
+      albumData,
+      batch,
+      usedIds,
+      makeMatchUsage(`Match Album Tracks (${albumData.album})`)
+    );
     for (const [k, v] of batchMap.entries()) {
       aiMatches.set(k, v);
       if (v.selected_ids[0]) usedIds.add(v.selected_ids[0]);
@@ -613,7 +641,8 @@ app.post("/api/album/match", async (c) => {
     const picked = await askAiToPickBestFullAlbum(
       c.env.GEMINI_API_KEY,
       albumData,
-      Array.from(fullAlbumPool.values())
+      Array.from(fullAlbumPool.values()),
+      makeMatchUsage(`Pick Full Album (${albumData.album})`)
     );
     fullAlbumOption = { candidate: picked.best, reason: picked.reason };
   }
@@ -629,16 +658,39 @@ app.post("/api/album/match", async (c) => {
 // Default Smart Track Search (Deduplicated)
 // ---------------------------------------------------------------------------
 app.post("/api/search/tracks", async (c) => {
-  if (!c.env.GEMINI_API_KEY) return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
-
   const email = c.get("userName");
   const telemetry = extractClientTelemetry(c.req.raw);
-  const body = (await c.req.json()) as { query?: string; number?: number; ignore_history?: boolean };
+  const body = (await c.req.json()) as {
+    query?: string;
+    number?: number;
+    ignore_history?: boolean;
+    raw?: boolean;
+    date_from?: string | null;
+    date_to?: string | null;
+  };
   const query = (body.query || "").trim();
   const targetAmount = Math.max(1, Math.min(20, Number(body.number || 5)));
+  const rawMode = Boolean(body.raw);
+  const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+  const dateFrom = body.date_from && isoDateRe.test(body.date_from.trim()) ? body.date_from.trim() : null;
+  const dateTo = body.date_to && isoDateRe.test(body.date_to.trim()) ? body.date_to.trim() : null;
+
   if (!query) return c.json({ error: "Search query is required." }, 400);
+  if (dateFrom && dateTo && dateFrom > dateTo) {
+    return c.json({ error: "Start date must be on or before end date." }, 400);
+  }
+  if (!rawMode && !c.env.GEMINI_API_KEY) {
+    return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
+  }
 
   const historyIds = body.ignore_history ? new Set<string>() : await getUserHistoryIds(c.env.DB, email);
+  const hasDateFilter = Boolean(dateFrom || dateTo);
+
+  // Fast path: when no date range filter is active, avoid downloading watch pages for all candidates upfront;
+  // fetch exact upload dates AFTER curation for ONLY the final selected tracks!
+  const fetchAmount = hasDateFilter
+    ? Math.max(16, Math.min(32, targetAmount * 3))
+    : Math.max(10, Math.min(25, targetAmount * 2));
 
   let runnerResp: Response;
   try {
@@ -648,8 +700,11 @@ app.post("/api/search/tracks", async (c) => {
       telemetry,
       body: {
         query,
-        fetch_amount: Math.max(15, targetAmount * 5),
+        fetch_amount: fetchAmount,
         history_ids: Array.from(historyIds),
+        date_from: dateFrom,
+        date_to: dateTo,
+        include_dates: hasDateFilter,
       },
     });
   } catch {
@@ -661,7 +716,7 @@ app.post("/api/search/tracks", async (c) => {
   }
 
   const data = (await runnerResp.json()) as { candidates: YouTubeCandidate[] };
-  const pool = (data.candidates || []).slice(0, Math.max(15, targetAmount * 3));
+  const pool = (data.candidates || []).slice(0, fetchAmount);
   if (pool.length === 0) {
     return c.json({
       looks_like_album: false,
@@ -672,9 +727,68 @@ app.post("/api/search/tracks", async (c) => {
     });
   }
 
-  const curated = await askAiToFilterTracks(c.env.GEMINI_API_KEY, pool, query, targetAmount);
+  async function enrichFinalDates(
+    items: Array<YouTubeCandidate & { is_full_album: boolean; reason: string }>
+  ) {
+    const needIds = items.filter((it) => !it.upload_date).map((it) => it.id);
+    if (needIds.length === 0) return items;
+    try {
+      const dr = await callRunner(c.env, "/yt-dates", {
+        method: "POST",
+        userEmail: email,
+        telemetry,
+        body: { video_ids: needIds },
+      });
+      if (dr.ok) {
+        const parsedDates = (await dr.json()) as { dates?: Record<string, string> };
+        const dateMap = parsedDates.dates || {};
+        return items.map((it) => ({
+          ...it,
+          upload_date: it.upload_date || dateMap[it.id] || null,
+        }));
+      }
+    } catch {
+      // Non-fatal: return tracks without dates if lookup fails
+    }
+    return items;
+  }
+
+  if (rawMode) {
+    const selected: Array<YouTubeCandidate & { is_full_album: boolean; reason: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const cand of pool) {
+      const key = normalizeTitleKey(cand.title);
+      if (key && seenKeys.has(key)) continue;
+      if (key) seenKeys.add(key);
+      selected.push({ ...cand, is_full_album: false, reason: "Direct YouTube search result" });
+      if (selected.length >= targetAmount) break;
+    }
+    const enriched = await enrichFinalDates(selected);
+    return c.json({
+      looks_like_album: false,
+      album_suggestion: null,
+      dedup_note: null,
+      selected: enriched,
+      raw_candidates: pool,
+    });
+  }
+
+  const onTrackSearchUsage: GeminiUsageCallback = (u) => {
+    c.executionCtx.waitUntil(
+      reportGeminiUsageToRunner(c.env, email, telemetry, { ...u, task: `Track Search (${query})` })
+    );
+  };
+  const curated = await askAiToFilterTracks(
+    c.env.GEMINI_API_KEY,
+    pool,
+    query,
+    targetAmount,
+    onTrackSearchUsage
+  );
+  const enrichedSelected = await enrichFinalDates(curated.selected);
   return c.json({
     ...curated,
+    selected: enrichedSelected,
     raw_candidates: pool,
   });
 });

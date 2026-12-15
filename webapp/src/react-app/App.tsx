@@ -83,7 +83,7 @@ export default function App() {
       <div className="login-wrap">
         <div className="loading-banner">
           <span className="spinner" />
-          <span>Loading Music Agent...</span>
+          <span>Loading YT Search Agent...</span>
         </div>
       </div>
     );
@@ -146,7 +146,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <span className="brand-dot" />
-          <span>Music Agent</span>
+          <span>YT Search Agent</span>
         </div>
 
         <div className="topbar-right">
@@ -222,7 +222,6 @@ export default function App() {
           <TrackSearchView
             runnerOnline={runnerOnline}
             runnerPaused={runnerPaused}
-            allowLong={allowLong}
             showDebug={showDebug}
             onSwitchToAlbumMode={handleSwitchToAlbumMode}
           />

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { fetchDiscography } from "../api/client";
 import type { DiscographyAlbum, DiscographyResponse } from "../types";
 
@@ -12,23 +12,52 @@ export default function DiscographyView({ onPickAlbum }: DiscographyViewProps) {
   const [filterText, setFilterText] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | "studio" | "soundtrack">("all");
   const [loading, setLoading] = useState(false);
+  const [cancelledNotice, setCancelledNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+    };
+  }, []);
+
+  function handleCancelSearch() {
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
+      searchAbortRef.current = null;
+    }
+    setLoading(false);
+    setCancelledNotice(true);
+  }
 
   async function handleSearch(e: React.FormEvent) {
     e.preventDefault();
     if (!query.trim()) return;
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
     setError(null);
+    setCancelledNotice(false);
     setLoading(true);
     setFilterText("");
     setTypeFilter("all");
     try {
-      const res = await fetchDiscography(query.trim());
+      const res = await fetchDiscography(query.trim(), controller.signal);
+      if (controller.signal.aborted) return;
       setData(res);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
       setData(null);
     } finally {
-      setLoading(false);
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+        setLoading(false);
+      }
     }
   }
 
@@ -65,9 +94,25 @@ export default function DiscographyView({ onPickAlbum }: DiscographyViewProps) {
       </form>
 
       {loading && (
-        <div className="loading-banner" role="status" aria-live="polite">
-          <span className="spinner" />
-          <span>Looking up official studio albums &amp; soundtracks on MusicBrainz &amp; iTunes...</span>
+        <div
+          className="loading-banner"
+          role="status"
+          aria-live="polite"
+          style={{ justifyContent: "space-between", flexWrap: "wrap" }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 12 }}>
+            <span className="spinner" />
+            <span>Looking up official studio albums &amp; soundtracks on MusicBrainz &amp; iTunes...</span>
+          </span>
+          <button className="btn danger small" type="button" onClick={handleCancelSearch}>
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {cancelledNotice && !loading && (
+        <div className="banner info" style={{ marginTop: 12 }}>
+          Search cancelled.
         </div>
       )}
 
