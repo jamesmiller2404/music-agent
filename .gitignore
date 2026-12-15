@@ -10,4 +10,5 @@ webapp/.wrangler/
 webapp/.dev.vars
 runner/.staging/
 runner/.venv/
+runner/.gemini_usage.json
 .dev.vars

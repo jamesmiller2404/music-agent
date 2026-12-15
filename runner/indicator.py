@@ -3,12 +3,163 @@
 import collections
 import ctypes
 import datetime
+import json
 import os
 import sys
 import threading
 import time
 import webbrowser
+from pathlib import Path
 from typing import Any, Callable, Optional
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None  # type: ignore
+
+
+def _pacific_today_str() -> str:
+    """Google Gemini API RPD quotas reset at midnight Pacific Time."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    # Fallback to fixed UTC-8 if Windows tzdata isn't installed
+    pt = datetime.timezone(datetime.timedelta(hours=-8))
+    return datetime.datetime.now(pt).strftime("%Y-%m-%d")
+
+
+class GeminiUsageTracker:
+    """Tracks local Gemini API token & request usage against configurable Free/Tier limits."""
+
+    def __init__(self, storage_path: Path):
+        self._lock = threading.Lock()
+        self._storage_path = storage_path
+        self._recent_calls: collections.deque[dict[str, Any]] = collections.deque(maxlen=400)
+        self._limits = {
+            "rpm": max(1, int(os.environ.get("GEMINI_LIMIT_RPM", "15"))),
+            "tpm": max(1000, int(os.environ.get("GEMINI_LIMIT_TPM", "250000"))),
+            "rpd": max(1, int(os.environ.get("GEMINI_LIMIT_RPD", "1000"))),
+            "tpd": max(1000, int(os.environ.get("GEMINI_LIMIT_TPD", "1000000"))),
+        }
+        self._state: dict[str, Any] = self._fresh_state()
+        self._load()
+
+    def _fresh_state(self) -> dict[str, Any]:
+        return {
+            "day_pt": _pacific_today_str(),
+            "model": "gemini-3.5-flash-lite",
+            "requests_today": 0,
+            "prompt_tokens_today": 0,
+            "output_tokens_today": 0,
+            "thought_tokens_today": 0,
+            "total_tokens_today": 0,
+            "rate_limits_today": 0,
+            "last_rate_limit_ts": None,
+            "last_call": None,
+        }
+
+    def _roll_day_if_needed(self) -> None:
+        today = _pacific_today_str()
+        if self._state.get("day_pt") != today:
+            self._state = self._fresh_state()
+
+    def _load(self) -> None:
+        if not self._storage_path.is_file():
+            return
+        try:
+            raw = json.loads(self._storage_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                base = self._fresh_state()
+                base.update(raw)
+                self._state = base
+                self._roll_day_if_needed()
+        except Exception:
+            pass
+
+    def _save(self) -> None:
+        try:
+            self._storage_path.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def record(
+        self,
+        model: str,
+        task: str,
+        user_email: str,
+        prompt_tokens: int,
+        output_tokens: int,
+        thought_tokens: int,
+        total_tokens: int,
+        rate_limited: bool = False,
+    ) -> None:
+        now = time.time()
+        ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            self._roll_day_if_needed()
+            if model:
+                self._state["model"] = model
+            self._state["requests_today"] += 1
+            self._state["prompt_tokens_today"] += max(0, int(prompt_tokens))
+            self._state["output_tokens_today"] += max(0, int(output_tokens))
+            self._state["thought_tokens_today"] += max(0, int(thought_tokens))
+            computed_total = max(0, int(total_tokens)) or (
+                max(0, int(prompt_tokens)) + max(0, int(output_tokens)) + max(0, int(thought_tokens))
+            )
+            self._state["total_tokens_today"] += computed_total
+            if rate_limited:
+                self._state["rate_limits_today"] += 1
+                self._state["last_rate_limit_ts"] = ts_str
+            self._state["last_call"] = {
+                "ts": ts_str,
+                "task": task or "Gemini Call",
+                "user": user_email or "unknown",
+                "prompt_tokens": max(0, int(prompt_tokens)),
+                "output_tokens": max(0, int(output_tokens)),
+                "thought_tokens": max(0, int(thought_tokens)),
+                "total_tokens": computed_total,
+                "rate_limited": bool(rate_limited),
+            }
+            self._recent_calls.append(
+                {
+                    "t": now,
+                    "prompt_tokens": max(0, int(prompt_tokens)),
+                    "total_tokens": computed_total,
+                }
+            )
+            self._save()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._state = self._fresh_state()
+            self._recent_calls.clear()
+            self._save()
+
+    def get_snapshot(self) -> dict[str, Any]:
+        cutoff = time.time() - 60.0
+        with self._lock:
+            self._roll_day_if_needed()
+            while self._recent_calls and self._recent_calls[0]["t"] < cutoff:
+                self._recent_calls.popleft()
+            rpm_used = len(self._recent_calls)
+            tpm_used = sum(c["prompt_tokens"] for c in self._recent_calls)
+            return {
+                "day_pt": self._state["day_pt"],
+                "model": self._state["model"],
+                "rpm_used": rpm_used,
+                "tpm_used": tpm_used,
+                "requests_today": self._state["requests_today"],
+                "prompt_tokens_today": self._state["prompt_tokens_today"],
+                "output_tokens_today": self._state["output_tokens_today"],
+                "thought_tokens_today": self._state["thought_tokens_today"],
+                "total_tokens_today": self._state["total_tokens_today"],
+                "rate_limits_today": self._state["rate_limits_today"],
+                "last_rate_limit_ts": self._state["last_rate_limit_ts"],
+                "last_call": self._state["last_call"],
+                "limits": dict(self._limits),
+            }
 
 
 def _set_windows_console_title(title: str) -> None:

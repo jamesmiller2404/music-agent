@@ -12,7 +12,10 @@ import threading
 import time
 import urllib.request
 import zipfile
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -23,7 +26,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
-from indicator import ActivityIndicator
+from indicator import ActivityIndicator, GeminiUsageTracker
 
 # Load root .env (shares FFMPEG_LOCATION / RUNNER_SECRET cleanly with CLI)
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -115,6 +118,124 @@ def get_staging_usage_mb() -> float:
     return round(total / (1024 * 1024), 2)
 
 
+_UPLOAD_DATE_CACHE: dict[str, str] = {}
+_UPLOAD_DATE_LOCK = threading.Lock()
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WATCH_DATE_PATTERNS = [
+    re.compile(r'"publishDate"\s*:\s*"(\d{4}-\d{2}-\d{2})'),
+    re.compile(r'"uploadDate"\s*:\s*"(\d{4}-\d{2}-\d{2})'),
+    re.compile(r'itemprop="datePublished"\s+content="(\d{4}-\d{2}-\d{2})'),
+    re.compile(r'itemprop="uploadDate"\s+content="(\d{4}-\d{2}-\d{2})'),
+]
+
+
+def _normalize_iso_date(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and val > 100_000_000:
+        try:
+            return datetime.fromtimestamp(float(val), tz=timezone.utc).strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            return None
+    s = str(val).strip()
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+    return m.group(1) if m else None
+
+
+def _fetch_video_upload_date(vid: str) -> Optional[str]:
+    if not vid:
+        return None
+    with _UPLOAD_DATE_LOCK:
+        cached = _UPLOAD_DATE_CACHE.get(vid)
+    if cached:
+        return cached
+    url = f"https://www.youtube.com/watch?v={vid}&hl=en"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip",
+            "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+999",
+        },
+    )
+    found: Optional[str] = None
+    try:
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            is_gzip = (resp.headers.get("Content-Encoding") or "").lower() == "gzip"
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
+            buf = ""
+            bytes_read = 0
+            # Read in chunks and stop immediately once the date meta/JSON tag appears
+            while bytes_read < 750_000:
+                chunk = resp.read(32_768)
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                raw_part = decompressor.decompress(chunk) if decompressor else chunk
+                text_part = raw_part.decode("utf-8", errors="ignore")
+                if not text_part:
+                    continue
+                window = buf[-120:] + text_part
+                for pat in _WATCH_DATE_PATTERNS:
+                    m = pat.search(window)
+                    if m:
+                        found = m.group(1)
+                        break
+                if found:
+                    break
+                buf = window[-120:]
+    except Exception:
+        return None
+    if found:
+        with _UPLOAD_DATE_LOCK:
+            if len(_UPLOAD_DATE_CACHE) > 2000:
+                _UPLOAD_DATE_CACHE.clear()
+            _UPLOAD_DATE_CACHE[vid] = found
+        return found
+    return None
+
+
+def _enrich_upload_dates(candidates: list[dict]) -> None:
+    missing = [c for c in candidates if not c.get("upload_date") and c.get("id")]
+    if not missing:
+        return
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        future_map = {pool.submit(_fetch_video_upload_date, c["id"]): c for c in missing}
+        for fut, cand in future_map.items():
+            try:
+                dt = fut.result(timeout=4.5)
+                if dt:
+                    cand["upload_date"] = dt
+            except Exception:
+                pass
+
+
+def _build_date_filtered_query(
+    query: str, date_from: Optional[str], date_to: Optional[str]
+) -> str:
+    parts = [query.strip()]
+    low = query.lower()
+    if date_from and _ISO_DATE_RE.match(date_from) and "after:" not in low:
+        try:
+            d = date.fromisoformat(date_from) - timedelta(days=1)
+            parts.append(f"after:{d.isoformat()}")
+        except ValueError:
+            pass
+    if date_to and _ISO_DATE_RE.match(date_to) and "before:" not in low:
+        try:
+            d = date.fromisoformat(date_to) + timedelta(days=1)
+            parts.append(f"before:{d.isoformat()}")
+        except ValueError:
+            pass
+    return " ".join(parts)
+
+
 def yt_search_flat(query: str, fetch_amount: int, history_ids: set[str]) -> tuple[list[dict], int]:
     ydl_opts = {
         "extract_flat": True,
@@ -152,6 +273,12 @@ def yt_search_flat(query: str, fetch_amount: int, history_ids: set[str]) -> tupl
         if not url.startswith("http"):
             url = f"https://www.youtube.com/watch?v={vid}"
 
+        upload_date = _normalize_iso_date(
+            entry.get("upload_date")
+            or entry.get("timestamp")
+            or entry.get("release_timestamp")
+        )
+
         candidates.append(
             {
                 "id": vid,
@@ -159,6 +286,7 @@ def yt_search_flat(query: str, fetch_amount: int, history_ids: set[str]) -> tupl
                 "channel": entry.get("uploader") or entry.get("channel") or "Unknown",
                 "views": entry.get("view_count"),
                 "duration": dur,
+                "upload_date": upload_date,
                 "url": url,
             }
         )
@@ -573,6 +701,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Music Agent Local Windows Runner", lifespan=lifespan)
+gemini_usage = GeminiUsageTracker(Path(__file__).resolve().parent / ".gemini_usage.json")
 
 
 def verify_secret(x_runner_secret: Optional[str] = Header(default=None)):
@@ -612,10 +741,28 @@ class ActivityReq(BaseModel):
     telemetry: dict[str, Any] = {}
 
 
+class GeminiUsageReq(BaseModel):
+    user_email: str = "unknown"
+    model: str = "gemini-3.5-flash-lite"
+    task: str = "Gemini Call"
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    total_tokens: int = 0
+    rate_limited: bool = False
+
+
+class YtDatesReq(BaseModel):
+    video_ids: list[str] = []
+
+
 class YtSearchReq(BaseModel):
     query: str
     fetch_amount: int = 15
     history_ids: list[str] = []
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+    include_dates: bool = True
 
 
 class YtBatchTrack(BaseModel):
@@ -678,6 +825,29 @@ def log_remote_activity(req: ActivityReq):
     return {"ok": True}
 
 
+@app.post("/gemini-usage", dependencies=[Depends(verify_secret)])
+def log_gemini_usage(req: GeminiUsageReq):
+    gemini_usage.record(
+        model=req.model,
+        task=req.task,
+        user_email=req.user_email,
+        prompt_tokens=req.prompt_tokens,
+        output_tokens=req.output_tokens,
+        thought_tokens=req.thought_tokens,
+        total_tokens=req.total_tokens,
+        rate_limited=req.rate_limited,
+    )
+    return {"ok": True}
+
+
+@app.post("/yt-dates", dependencies=[Depends(verify_secret)])
+def yt_dates(req: YtDatesReq):
+    ids = [str(v).strip() for v in req.video_ids if str(v).strip()][:30]
+    items = [{"id": vid, "upload_date": None} for vid in ids]
+    _enrich_upload_dates(items)
+    return {"dates": {item["id"]: item.get("upload_date") for item in items if item.get("upload_date")}}
+
+
 @app.post("/yt-search", dependencies=[Depends(verify_secret)])
 def yt_search(
     req: YtSearchReq,
@@ -686,7 +856,16 @@ def yt_search(
 ):
     if indicator.paused:
         raise HTTPException(status_code=503, detail="Host PC has paused remote requests.")
-    indicator.record_event(x_user_email, "YouTube Track Search", req.query, telemetry=telemetry)
+    date_from = req.date_from.strip() if req.date_from and _ISO_DATE_RE.match(req.date_from.strip()) else None
+    date_to = req.date_to.strip() if req.date_to and _ISO_DATE_RE.match(req.date_to.strip()) else None
+    date_note = f"{date_from or '...'} to {date_to or '...'}" if (date_from or date_to) else ""
+    indicator.record_event(
+        x_user_email,
+        "YouTube Track Search",
+        req.query,
+        telemetry=telemetry,
+        details=f"Dates: {date_note}" if date_note else "",
+    )
     was_busy = indicator.get_snapshot()["active_user"] is not None
     if not was_busy:
         indicator.set_activity(
@@ -697,7 +876,22 @@ def yt_search(
             telemetry=telemetry,
         )
     try:
-        cands, skipped = yt_search_flat(req.query, req.fetch_amount, set(req.history_ids))
+        effective_query = _build_date_filtered_query(req.query, date_from, date_to)
+        cands, skipped = yt_search_flat(effective_query, req.fetch_amount, set(req.history_ids))
+        if req.include_dates or date_from or date_to:
+            _enrich_upload_dates(cands)
+        if date_from or date_to:
+            filtered = []
+            for c in cands:
+                u_date = c.get("upload_date")
+                if not u_date:
+                    continue
+                if date_from and u_date < date_from:
+                    continue
+                if date_to and u_date > date_to:
+                    continue
+                filtered.append(c)
+            cands = filtered
         return {"candidates": cands, "skipped_history": skipped}
     finally:
         if not was_busy:
@@ -938,6 +1132,7 @@ def monitor_state():
         "staging_mb": get_staging_usage_mb(),
         "port": RUNNER_PORT,
         "jobs": active_jobs,
+        "gemini_usage": gemini_usage.get_snapshot(),
     }
 
 
@@ -950,6 +1145,12 @@ def monitor_toggle_pause():
 def monitor_clear_log():
     indicator.clear_history()
     return {"cleared": True}
+
+
+@app.post("/monitor/reset-gemini-usage", dependencies=[Depends(verify_monitor_token)])
+def monitor_reset_gemini_usage():
+    gemini_usage.reset()
+    return {"reset": True}
 
 
 @app.get("/monitor", response_class=HTMLResponse, dependencies=[Depends(verify_monitor_token)])
@@ -988,7 +1189,20 @@ def monitor_dashboard():
   th, td {{ text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); vertical-align:top; }}
   th {{ color:var(--muted); font-weight:600; font-size:.78rem; text-transform:uppercase; }}
   .tag {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:.75rem; font-weight:600; background:rgba(99,102,241,.2); color:#c7d2fe; }}
+  .tag.warn {{ background:rgba(239,68,68,.2); color:#fecaca; }}
   .muted {{ color:var(--muted); }}
+  .quota-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }}
+  .quota-box {{ background:var(--card2); border:1px solid var(--border); border-radius:10px; padding:12px 14px; }}
+  .quota-head {{ display:flex; justify-content:space-between; align-items:baseline; gap:8px; font-size:.8rem; color:var(--muted); }}
+  .quota-val {{ font-size:1.05rem; font-weight:700; color:var(--text); margin:4px 0 7px; }}
+  .bar-bg {{ width:100%; height:7px; border-radius:999px; background:#0b0f17; border:1px solid var(--border); overflow:hidden; }}
+  .bar-fill {{ height:100%; border-radius:999px; background:var(--green); transition:width .3s ease; }}
+  .bar-fill.warn {{ background:var(--amber); }}
+  .bar-fill.danger {{ background:var(--red); }}
+  .card-head {{ display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px; }}
+  .card-head h2 {{ margin:0; }}
+  a {{ color:#a5b4fc; text-decoration:none; }}
+  a:hover {{ text-decoration:underline; }}
 </style>
 </head>
 <body>
@@ -1010,6 +1224,22 @@ def monitor_dashboard():
     <div class="stat"><div class="stat-label">Queued Jobs</div><div id="qdepth" class="stat-val">0</div></div>
     <div class="stat"><div class="stat-label">Temp Staging Size</div><div id="staging" class="stat-val">0 MB</div></div>
     <div class="stat"><div class="stat-label">FFmpeg Status</div><div id="ffmpeg" class="stat-val" style="font-size:.85rem">—</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2>Gemini API Token &amp; Quota Usage</h2>
+        <div id="geminiMeta" class="muted" style="font-size:.8rem;margin-top:2px">Tracking actual tokens reported by Gemini · Daily counters reset midnight Pacific Time</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <a class="btn" href="https://aistudio.google.com/rate-limit" target="_blank" rel="noreferrer" style="font-size:.82rem;padding:6px 11px">AI Studio Limits ↗</a>
+        <button class="btn" onclick="resetGemini()" style="font-size:.82rem;padding:6px 11px">Reset Counters</button>
+      </div>
+    </div>
+    <div id="geminiWarn" style="display:none;margin-bottom:12px"></div>
+    <div id="geminiGrid" class="quota-grid"></div>
+    <div id="geminiLastCall" class="muted" style="font-size:.82rem;margin-top:10px"></div>
   </div>
 
   <div class="card">
@@ -1057,6 +1287,16 @@ async function clearLog() {{
   await fetch(`/monitor/clear-log?token=${{encodeURIComponent(TOKEN)}}`, {{ method: "POST" }});
   refresh();
 }}
+async function resetGemini() {{
+  await fetch(`/monitor/reset-gemini-usage?token=${{encodeURIComponent(TOKEN)}}`, {{ method: "POST" }});
+  refresh();
+}}
+function fmtNum(n) {{
+  return Number(n || 0).toLocaleString();
+}}
+function barClass(pct) {{
+  return pct >= 85 ? "bar-fill danger" : pct >= 60 ? "bar-fill warn" : "bar-fill";
+}}
 async function refresh() {{
   try {{
     const r = await fetch(`/monitor/state?token=${{encodeURIComponent(TOKEN)}}`);
@@ -1071,6 +1311,61 @@ async function refresh() {{
     document.getElementById("qdepth").textContent = String(d.queue_depth || 0);
     document.getElementById("staging").textContent = `${{d.staging_mb ?? 0}} MB`;
     document.getElementById("ffmpeg").textContent = d.ffmpeg_dir || "NOT FOUND";
+
+    const gu = d.gemini_usage || null;
+    if (gu) {{
+      const lim = gu.limits || {{ rpm: 15, tpm: 250000, rpd: 1000, tpd: 1000000 }};
+      document.getElementById("geminiMeta").textContent =
+        `Model: ${{gu.model || "gemini-3.5-flash-lite"}} · Pacific Day: ${{gu.day_pt || "—"}} · Customize limits in .env (GEMINI_LIMIT_RPM/TPM/RPD/TPD)`;
+      const warnEl = document.getElementById("geminiWarn");
+      if (gu.rate_limits_today > 0) {{
+        warnEl.style.display = "block";
+        warnEl.innerHTML = `<span class="tag warn">⚠️ ${{gu.rate_limits_today}} rate-limit (429) hit(s) today · Last: ${{esc(gu.last_rate_limit_ts || "")}}</span>`;
+      }} else {{
+        warnEl.style.display = "none";
+      }}
+      const items = [
+        {{
+          label: "Requests / Min (RPM)",
+          used: gu.rpm_used || 0,
+          limit: lim.rpm || 15,
+          sub: "Rolling 60s window"
+        }},
+        {{
+          label: "Input Tokens / Min (TPM)",
+          used: gu.tpm_used || 0,
+          limit: lim.tpm || 250000,
+          sub: "Rolling 60s window"
+        }},
+        {{
+          label: "Requests Today (RPD)",
+          used: gu.requests_today || 0,
+          limit: lim.rpd || 1000,
+          sub: "Resets midnight PT"
+        }},
+        {{
+          label: "Total Tokens Today",
+          used: gu.total_tokens_today || 0,
+          limit: lim.tpd || 1000000,
+          sub: `In: ${{fmtNum(gu.prompt_tokens_today)}} · Out: ${{fmtNum(gu.output_tokens_today)}} · Thought: ${{fmtNum(gu.thought_tokens_today)}}`
+        }},
+      ];
+      document.getElementById("geminiGrid").innerHTML = items.map(it => {{
+        const pct = Math.min(100, Math.round((it.used / Math.max(1, it.limit)) * 100));
+        return `
+          <div class="quota-box">
+            <div class="quota-head"><span>${{esc(it.label)}}</span><strong>${{pct}}%</strong></div>
+            <div class="quota-val">${{fmtNum(it.used)}} <span class="muted" style="font-size:.82rem;font-weight:500">/ ${{fmtNum(it.limit)}}</span></div>
+            <div class="bar-bg"><div class="${{barClass(pct)}}" style="width:${{pct}}%"></div></div>
+            <div class="muted" style="font-size:.75rem;margin-top:6px">${{esc(it.sub)}}</div>
+          </div>`;
+      }}).join("");
+
+      const lc = gu.last_call;
+      document.getElementById("geminiLastCall").textContent = lc
+        ? `Last Gemini call (${{lc.ts}}): ${{lc.task}} by ${{lc.user}} — ${{fmtNum(lc.prompt_tokens)}} in + ${{fmtNum(lc.output_tokens)}} out + ${{fmtNum(lc.thought_tokens)}} thought = ${{fmtNum(lc.total_tokens)}} tokens${{lc.rate_limited ? " [429 RATE LIMITED]" : ""}}`
+        : "No Gemini API calls recorded yet today.";
+    }}
 
     const activeBox = document.getElementById("activeBox");
     if (isActive) {{

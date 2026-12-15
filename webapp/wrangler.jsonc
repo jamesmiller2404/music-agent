@@ -26,14 +26,14 @@
       "database_id": "9c219341-9ffa-44d3-b463-13a1bccda6d3",
       "migrations_dir": "migrations"
     }
-  ]
+  ],
   // After creating your Cloudflare Tunnel + Workers VPC Service (see DEPLOY_CLOUDFLARE.md),
   // uncomment the vpc_services block below and replace service_id with your VPC Service ID:
-  // "vpc_services": [
-  //   {
-  //     "binding": "LOCAL_RUNNER",
-  //     "service_id": "REPLACE_WITH_VPC_SERVICE_ID",
-  //     "remote": true
-  //   }
-  // ]
+  "vpc_services": [
+     {
+       "binding": "LOCAL_RUNNER",
+       "service_id": "01a277cb-ad37-7201-9990-f1373232bdd1",
+       "remote": true
+     }
+   ]
 }
