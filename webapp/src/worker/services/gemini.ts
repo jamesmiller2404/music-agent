@@ -3,6 +3,7 @@ import {
   MODEL_NAME,
   formatDuration,
   formatViews,
+  isOfficialLiveContext,
   normalizeTitleKey,
   sleep,
 } from "./utils";
@@ -22,6 +23,10 @@ export interface YouTubeCandidate {
   upload_date?: string | null;
   url: string;
   auth_tier?: number;
+  is_art_track?: boolean;
+  art_track_album?: string | null;
+  album_match?: boolean;
+  is_live?: boolean;
 }
 
 export interface GeminiUsageReport {
@@ -364,19 +369,27 @@ export async function askAiToMatchAlbumTracks(
   alreadyUsedIds: Set<string>,
   onUsage?: GeminiUsageCallback
 ): Promise<Map<string, { selected_ids: string[]; confidence?: string; reason?: string }>> {
+  const albumIsLive = isOfficialLiveContext(`${albumData.album} ${albumData.edition}`);
   const payload = batchEntries.map((entry) => ({
     track: entry.track,
     title: entry.title,
     track_artist: entry.artist || albumData.artist,
+    track_is_live: albumIsLive || isOfficialLiveContext(entry.title),
     reference_duration_str: formatDuration(entry.duration_sec),
     candidates: entry.candidates.map((c) => ({
       id: c.id,
       title: c.title,
       channel: c.channel,
-      is_official_channel: (c.auth_tier ?? 1) === 0,
+      channel_tier: c.auth_tier ?? 2,
+      is_studio_art_track: Boolean(c.is_art_track),
+      art_track_album: c.art_track_album || null,
+      album_matches_target: Boolean(c.album_match),
+      flagged_live: Boolean(c.is_live),
       views: c.views,
       views_str: formatViews(c.views),
       duration_str: formatDuration(c.duration),
+      duration_diff_sec:
+        entry.duration_sec && c.duration !== null ? Math.abs(c.duration - entry.duration_sec) : null,
     })),
   }));
 
@@ -386,6 +399,7 @@ export async function askAiToMatchAlbumTracks(
     - Album: ${albumData.album}
     - Edition: ${albumData.edition}
     - Year: ${albumData.year ?? "Unknown"}
+    - Album Is Live Release: ${albumIsLive}
 
     Already used YouTube video IDs (MUST NOT be reused): ${JSON.stringify(Array.from(alreadyUsedIds).sort())}
 
@@ -393,11 +407,14 @@ export async function askAiToMatchAlbumTracks(
     ${JSON.stringify(payload, null, 2)}
 
     CRITICAL MATCHING & QUALITY RULES (IN STRICT PRIORITY ORDER):
-    1. OFFICIAL AUDIO & AUTHENTIC ARTIST UPLOADS FIRST: ALWAYS prioritize candidates with "is_official_channel": true (official Artist channel, "Artist - Topic", VEVO, or major soundtrack label) AND high view counts.
-    2. DO NOT BE STRICT ON TRACK LENGTH: YouTube track durations are unreliable and frequently differ from album database durations by 15-60+ seconds (intros, outros, silence, remasters, or music video edits). NEVER reject a genuine official Artist/Topic upload because its duration doesn't match "reference_duration_str" closely! Use duration ONLY to reject full-album compilations (30-90 min) or tiny clips (< 45s).
-    3. STRICTLY REJECT: covers, student/school performances (e.g., School of Rock, recitals), amateur low-view (< 1,000 views) recordings when looking for a well-known artist, parodies, karaoke, instrumental covers, 5.1/surround mixes, guitar presets, and live bootlegs (unless the track itself is a live track and performed by the actual artist).
-    4. STRICT DEDUPLICATION: NEVER assign the same video ID to two different tracks, and NEVER reuse any ID from the already-used list.
-    5. Return up to 3 valid ranked IDs ("selected_ids": [best, fallback1, fallback2]) per track. If NO candidate is genuinely performed by the right artist, return "selected_ids": [] and explain why in "reason".
+    1. STUDIO ALBUM MASTERS FIRST: When "track_is_live" is false, ALWAYS prioritize genuine studio album audio:
+       - Best: "is_studio_art_track": true with "album_matches_target": true (or "channel_tier": 0 "Artist - Topic" audio matching the studio album).
+       - Next: "channel_tier": 0 ("Artist - Topic") or "channel_tier": 1 (official Artist / VEVO / label) studio audio/lyric/official video — NEVER let a high-view live concert video beat a lower-view studio "- Topic" master!
+    2. STRICTLY REJECT ALL LIVE PERFORMANCES FOR STUDIO TRACKS: When "track_is_live" is false, REJECT ALL live versions — including official Artist/VEVO concert videos, festival performances, TV/late-night/radio sessions (Tiny Desk, KEXP, Live Lounge, SNL, Fallon, etc.), unplugged versions, "flagged_live": true candidates, and even "- Topic" Art Tracks whose "art_track_album" is a live album! Only pick a live recording if "track_is_live" is true.
+    3. USE DURATION PROXIMITY AS A STUDIO TIE-BREAKER: Studio album masters typically have "duration_diff_sec" <= 15s (often <= 5s), while live performances and extended music videos drift much further. Prefer closer duration matches, but do NOT reject an authentic studio upload solely for a small remaster/silence difference if no closer studio upload exists. Still reject full-album compilations (30-90 min) or tiny clips (< 45s).
+    4. STRICTLY REJECT JUNK: covers, student/school performances (e.g., School of Rock, recitals), amateur low-view (< 1,000 views) recordings when looking for a well-known artist, parodies, karaoke, instrumental covers, 5.1/surround mixes, guitar presets, and live bootlegs.
+    5. STRICT DEDUPLICATION: NEVER assign the same video ID to two different tracks, and NEVER reuse any ID from the already-used list.
+    6. Return up to 3 valid ranked IDs ("selected_ids": [best, fallback1, fallback2]) per track. If NO candidate is genuinely performed by the right artist (and studio when required), return "selected_ids": [] and explain why in "reason".
 
     Return ONLY a raw JSON object:
     {
@@ -406,7 +423,7 @@ export async function askAiToMatchAlbumTracks(
           "track": 1,
           "selected_ids": ["best_video_id", "fallback_video_id"],
           "confidence": "high",
-          "reason": "Short note (e.g. Official Artist upload, 18.8M views)"
+          "reason": "Short note (e.g. Studio Art Track matching album, 4:12)"
         }
       ]
     }
@@ -481,21 +498,30 @@ export async function askAiToFilterTracks(
   candidates: YouTubeCandidate[],
   userIntent: string,
   targetAmount: number,
-  onUsage?: GeminiUsageCallback
+  onUsage?: GeminiUsageCallback,
+  preferStudio = true
 ): Promise<{
   looks_like_album: boolean;
   album_suggestion: string | null;
   dedup_note: string | null;
   selected: Array<YouTubeCandidate & { is_full_album: boolean; reason: string }>;
 }> {
+  const wantsLive = !preferStudio || isOfficialLiveContext(userIntent);
   const compact = candidates.map((c) => ({
     id: c.id,
     title: c.title,
     channel: c.channel,
     views: c.views,
     dur: formatDuration(c.duration),
+    ...(c.is_art_track ? { studio_art_track: true } : {}),
+    ...(c.art_track_album ? { album: c.art_track_album } : {}),
+    ...(c.is_live ? { flagged_live: true } : {}),
     ...(c.upload_date ? { date: c.upload_date } : {}),
   }));
+
+  const studioRule = wantsLive
+    ? ""
+    : `\n    4b. STUDIO RECORDINGS PREFERRED FOR MUSIC: If the user is searching for a song/music track and did NOT ask for a live version, strongly prefer official studio recordings ("studio_art_track": true / "Artist - Topic" / Official Audio) over live concert performances, festival clips, or TV/radio live sessions ("flagged_live": true). Do NOT apply this restriction to non-music queries like news, interviews, or podcasts.`;
 
   const prompt = `
     The user wants YouTube audio (music, songs, interviews, news segments, podcasts, documentaries, speeches, mixes, etc.) matching: "${userIntent}".
@@ -506,7 +532,7 @@ export async function askAiToFilterTracks(
     1. Return up to ${targetAmount} DISTINCT, relevant results matching "${userIntent}".
     2. DO NOT restrict to music only — keep relevant TV/news segments (e.g. "60 Minutes"), interviews, podcasts, lectures, or mixes!
     3. Filter out only ongoing 24/7 livestreams, off-topic spam, or low-quality reaction re-uploads when official/original uploads exist.
-    4. Prioritize official channels (broadcast/news/Artist/Topic/podcast/label) and high-view trusted uploads.
+    4. Prioritize official channels (broadcast/news/Artist/Topic/podcast/label) and high-view trusted uploads.${studioRule}
     5. STRICT DEDUPLICATION: Never pick two IDs for the EXACT SAME song, episode/interview, or multiple copies of the SAME full album/soundtrack.
     6. DISTINCT LONG VIDEOS ARE ALLOWED: Multiple DIFFERENT episodes, interviews, documentaries, or mixes are NOT duplicates — include up to ${targetAmount}.
     7. Set "is_full_album": true ONLY for full music albums or full film soundtrack compilations.

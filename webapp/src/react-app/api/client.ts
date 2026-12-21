@@ -110,7 +110,8 @@ export function searchCuratedTracks(
   rawMode = false,
   dateFrom?: string,
   dateTo?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  preferStudio = true
 ): Promise<TrackSearchResponse> {
   return apiJson<TrackSearchResponse>("/api/search/tracks", {
     method: "POST",
@@ -120,6 +121,7 @@ export function searchCuratedTracks(
       number,
       ignore_history: ignoreHistory,
       raw: rawMode,
+      prefer_studio: preferStudio,
       date_from: dateFrom || null,
       date_to: dateTo || null,
     }),
@@ -146,6 +148,10 @@ export function createDownloadJob(payload: {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function fetchJobs(): Promise<{ jobs: JobStateResponse[]; runner_offline?: boolean }> {
+  return apiJson<{ jobs: JobStateResponse[]; runner_offline?: boolean }>("/api/jobs");
 }
 
 export function fetchJobState(jobId: string): Promise<JobStateResponse> {

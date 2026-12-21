@@ -1,11 +1,18 @@
 import React, { useEffect, useState } from "react";
-import { fetchAuthStatus, fetchMe, logoutSession } from "./api/client";
+import { fetchAuthStatus, fetchJobs, fetchMe, logoutSession } from "./api/client";
 import AlbumWizard, { type AlbumLaunchSeed } from "./components/AlbumWizard";
 import DiscographyView from "./components/DiscographyView";
+import DownloadsDrawer from "./components/DownloadsDrawer";
 import HistoryDrawer from "./components/HistoryDrawer";
 import LoginScreen from "./components/LoginScreen";
 import TrackSearchView from "./components/TrackSearchView";
-import type { DiscographyAlbum, MeResponse } from "./types";
+import type { DiscographyAlbum, JobStateResponse, MeResponse } from "./types";
+import {
+  loadAutoDownloadPref,
+  loadSavedJobIds,
+  persistSavedJobId,
+  saveAutoDownloadPref,
+} from "./utils/downloadHelper";
 
 type ActiveTab = "album" | "discography" | "tracks";
 
@@ -20,10 +27,29 @@ export default function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [showHealthPanel, setShowHealthPanel] = useState(false);
+  const [stagedJobs, setStagedJobs] = useState<JobStateResponse[]>([]);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [savedJobIds, setSavedJobIds] = useState<Set<string>>(() => loadSavedJobIds());
+  const [autoDownload, setAutoDownloadState] = useState<boolean>(() => loadAutoDownloadPref());
   const [albumSeed, setAlbumSeed] = useState<AlbumLaunchSeed | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [allowLong, setAllowLong] = useState(false);
   const [showDebug, setShowDebug] = useState(false);
+
+  const setAutoDownload = React.useCallback((v: boolean) => {
+    setAutoDownloadState(v);
+    saveAutoDownloadPref(v);
+  }, []);
+
+  const handleMarkJobSaved = React.useCallback((jobId: string) => {
+    setSavedJobIds(persistSavedJobId(jobId));
+  }, []);
+
+  const refreshJobs = React.useCallback(() => {
+    fetchJobs()
+      .then((res) => setStagedJobs(res.jobs || []))
+      .catch(() => {});
+  }, []);
 
   const refreshHealth = React.useCallback(() => {
     setCheckingHealth(true);
@@ -73,13 +99,34 @@ export default function App() {
       .finally(() => setAuthChecked(true));
   }, []);
 
-  // Poll /api/me only when authenticated
+  // Poll /api/me and /api/jobs only when authenticated
   useEffect(() => {
     if (!authenticated) return;
     refreshHealth();
-    const timer = window.setInterval(refreshHealth, 10000);
+    refreshJobs();
+    const timer = window.setInterval(() => {
+      refreshHealth();
+      refreshJobs();
+    }, 10000);
     return () => window.clearInterval(timer);
-  }, [authenticated, refreshHealth]);
+  }, [authenticated, refreshHealth, refreshJobs]);
+
+  const activeJobsCount = stagedJobs.filter((j) => j.status === "queued" || j.status === "running").length;
+  const readyJobs = stagedJobs.filter(
+    (j) => j.status === "completed" && (j.zip_ready || j.tracks.some((t) => t.status === "done"))
+  );
+  const unsavedReadyCount = readyJobs.filter((j) => !savedJobIds.has(j.job_id)).length;
+
+  // Warn before closing/reloading browser tab if a download is running or completed-but-unsaved
+  useEffect(() => {
+    if (!authenticated || (activeJobsCount === 0 && unsavedReadyCount === 0)) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [authenticated, activeJobsCount, unsavedReadyCount]);
 
   async function handleLogout() {
     await logoutSession().catch(() => {});
@@ -189,6 +236,26 @@ export default function App() {
           >
             <span className={`status-dot ${statusDotClass}`} />
             {statusLabel}
+          </button>
+          <button
+            className={`btn small ${unsavedReadyCount > 0 ? "success" : "secondary"}`}
+            type="button"
+            onClick={() => {
+              refreshJobs();
+              setDownloadsOpen(true);
+            }}
+            title="View active and recently completed downloads (kept ready for ~25 min)"
+          >
+            ⬇ Downloads
+            {stagedJobs.length > 0 && (
+              <span className="pill-count">
+                {unsavedReadyCount > 0
+                  ? `${unsavedReadyCount} new`
+                  : activeJobsCount > 0
+                    ? `${activeJobsCount} active`
+                    : stagedJobs.length}
+              </span>
+            )}
           </button>
           <span className="user-pill">{displayName}</span>
           <button className="btn secondary small" type="button" onClick={() => setDrawerOpen(true)}>
@@ -334,25 +401,53 @@ export default function App() {
       </nav>
 
       <main>
-        {tab === "album" && (
+        <div style={{ display: tab === "album" ? "block" : "none" }}>
           <AlbumWizard
             seed={albumSeed}
             runnerOnline={runnerOnline}
             runnerPaused={runnerPaused}
             allowLong={allowLong}
+            autoDownload={autoDownload}
             showDebug={showDebug}
+            savedJobIds={savedJobIds}
+            onMarkJobSaved={handleMarkJobSaved}
+            onJobsChanged={refreshJobs}
+            onOpenDownloads={() => {
+              refreshJobs();
+              setDownloadsOpen(true);
+            }}
           />
-        )}
-        {tab === "discography" && <DiscographyView onPickAlbum={handlePickAlbumFromDisco} />}
-        {tab === "tracks" && (
+        </div>
+        <div style={{ display: tab === "discography" ? "block" : "none" }}>
+          <DiscographyView onPickAlbum={handlePickAlbumFromDisco} />
+        </div>
+        <div style={{ display: tab === "tracks" ? "block" : "none" }}>
           <TrackSearchView
             runnerOnline={runnerOnline}
             runnerPaused={runnerPaused}
+            autoDownload={autoDownload}
             showDebug={showDebug}
+            savedJobIds={savedJobIds}
+            onMarkJobSaved={handleMarkJobSaved}
+            onJobsChanged={refreshJobs}
+            onOpenDownloads={() => {
+              refreshJobs();
+              setDownloadsOpen(true);
+            }}
             onSwitchToAlbumMode={handleSwitchToAlbumMode}
           />
-        )}
+        </div>
       </main>
+
+      <DownloadsDrawer
+        open={downloadsOpen}
+        onClose={() => setDownloadsOpen(false)}
+        jobs={stagedJobs}
+        savedJobIds={savedJobIds}
+        onMarkJobSaved={handleMarkJobSaved}
+        onRefreshJobs={refreshJobs}
+        runnerOnline={runnerOnline}
+      />
 
       <HistoryDrawer
         open={drawerOpen}
@@ -360,6 +455,8 @@ export default function App() {
         userEmail={displayName}
         allowLong={allowLong}
         setAllowLong={setAllowLong}
+        autoDownload={autoDownload}
+        setAutoDownload={setAutoDownload}
         showDebug={showDebug}
         setShowDebug={setShowDebug}
       />

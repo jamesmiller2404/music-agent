@@ -17,6 +17,13 @@ import type {
   JobStateResponse,
   VerifiedTracklist,
 } from "../types";
+import {
+  formatExpiryCountdown,
+  getPrimaryDownloadTarget,
+  saveJobToLocalFolder,
+  supportsDirectFolderSave,
+  triggerBrowserDownload,
+} from "../utils/downloadHelper";
 
 export interface AlbumLaunchSeed {
   query: string;
@@ -30,7 +37,12 @@ interface AlbumWizardProps {
   runnerOnline: boolean;
   runnerPaused: boolean;
   allowLong: boolean;
+  autoDownload: boolean;
   showDebug: boolean;
+  savedJobIds: Set<string>;
+  onMarkJobSaved: (jobId: string) => void;
+  onJobsChanged: () => void;
+  onOpenDownloads: () => void;
 }
 
 export default function AlbumWizard({
@@ -38,7 +50,12 @@ export default function AlbumWizard({
   runnerOnline,
   runnerPaused,
   allowLong,
+  autoDownload,
   showDebug,
+  savedJobIds,
+  onMarkJobSaved,
+  onJobsChanged,
+  onOpenDownloads,
 }: AlbumWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [query, setQuery] = useState("");
@@ -55,12 +72,18 @@ export default function AlbumWizard({
 
   const [jobId, setJobId] = useState<string | null>(null);
   const [jobState, setJobState] = useState<JobStateResponse | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
+  const [autoDownloadNotice, setAutoDownloadNotice] = useState<string | null>(null);
+  const [folderSaving, setFolderSaving] = useState(false);
+  const [folderStatusMsg, setFolderStatusMsg] = useState<string | null>(null);
 
   const [loadingMsg, setLoadingMsg] = useState<string | null>(null);
   const [canCancelLoading, setCanCancelLoading] = useState(false);
   const [cancelledNotice, setCancelledNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestAbortRef = useRef<AbortController | null>(null);
+  const autoDownloadedJobsRef = useRef<Set<string>>(new Set());
+  const canPickFolder = supportsDirectFolderSave();
 
   useEffect(() => {
     return () => {
@@ -89,10 +112,13 @@ export default function AlbumWizard({
     setMatchResult(null);
     setJobId(null);
     setJobState(null);
+    setConfirmingReset(false);
+    setAutoDownloadNotice(null);
+    setFolderStatusMsg(null);
     void runEditionLookup(seed.query, [], seed.preselectedRgId, seed.preselectedArtist);
   }, [seed]);
 
-  // Poll active job progress every 1.5s until completed/failed
+  // Poll active job progress every 0.8s until completed/failed
   useEffect(() => {
     if (!jobId) return;
     let active = true;
@@ -104,6 +130,20 @@ export default function AlbumWizard({
         setJobState(state);
         if (state.status === "completed" || state.status === "failed") {
           active = false;
+          onJobsChanged();
+          if (
+            state.status === "completed" &&
+            autoDownload &&
+            (state.zip_ready || state.tracks.some((t) => t.status === "done")) &&
+            !autoDownloadedJobsRef.current.has(state.job_id)
+          ) {
+            autoDownloadedJobsRef.current.add(state.job_id);
+            const target = getPrimaryDownloadTarget(state);
+            triggerBrowserDownload(target.url, target.filename);
+            setAutoDownloadNotice(
+              `Automatic download started for "${target.filename}". Check your Downloads folder (extracting the .zip creates an organized album folder). If your browser blocked the automatic download, tap the green Download button above.`
+            );
+          }
         }
       } catch (e) {
         if (active) setError(e instanceof Error ? e.message : String(e));
@@ -119,7 +159,7 @@ export default function AlbumWizard({
       active = false;
       window.clearInterval(timer);
     };
-  }, [jobId]);
+  }, [jobId, autoDownload, onJobsChanged]);
 
   async function runEditionLookup(
     searchText: string,
@@ -348,7 +388,12 @@ export default function AlbumWizard({
         tracks: jobTracks,
       });
       setJobId(created.job_id);
+      setJobState(null);
+      setConfirmingReset(false);
+      setAutoDownloadNotice(null);
+      setFolderStatusMsg(null);
       setStep(4);
+      onJobsChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -630,7 +675,19 @@ export default function AlbumWizard({
                         {String(item.track).padStart(2, "0")}. {item.title}
                       </strong>
                       <span className="muted">({formatDuration(item.duration_sec)})</span>
-                      {currentCand && (currentCand.auth_tier ?? 1) === 0 && (
+                      {currentCand && (currentCand.is_art_track || (currentCand.auth_tier ?? 2) === 0) && (
+                        <span
+                          className="badge official"
+                          title={
+                            currentCand.art_track_album
+                              ? `YouTube Music Studio Art Track · Album: ${currentCand.art_track_album}`
+                              : "Official Topic / Studio Audio"
+                          }
+                        >
+                          {currentCand.album_match ? "Studio Master ✓" : "Studio Audio"}
+                        </span>
+                      )}
+                      {currentCand && !currentCand.is_art_track && (currentCand.auth_tier ?? 2) === 1 && (
                         <span className="badge official">Official</span>
                       )}
                       {item.is_long && <span className="badge warn">&gt;10 min</span>}
@@ -669,7 +726,12 @@ export default function AlbumWizard({
                         >
                           {item.candidates.map((c, idx) => (
                             <option key={c.id} value={c.id}>
-                              #{idx + 1} {(c.auth_tier ?? 1) === 0 ? "[Official] " : ""}
+                              #{idx + 1}{" "}
+                              {c.is_art_track || (c.auth_tier ?? 2) === 0
+                                ? "[Studio] "
+                                : (c.auth_tier ?? 2) === 1
+                                  ? "[Official] "
+                                  : ""}
                               {c.channel} ({formatDuration(c.duration)})
                             </option>
                           ))}
@@ -735,6 +797,48 @@ export default function AlbumWizard({
           return stage || "";
         };
 
+        const primaryTarget = getPrimaryDownloadTarget(jobState);
+        const isJobSaved = savedJobIds.has(jobState.job_id);
+        const doneCount = jobState.tracks.filter((t) => t.status === "done").length;
+        const expiryText = formatExpiryCountdown(jobState.expires_in_sec);
+        const hasUnsavedFiles =
+          jobState.status === "queued" ||
+          jobState.status === "running" ||
+          (jobState.status === "completed" && (jobState.zip_ready || doneCount > 0) && !isJobSaved);
+
+        const resetToNewAlbum = () => {
+          setConfirmingReset(false);
+          setAutoDownloadNotice(null);
+          setFolderStatusMsg(null);
+          setStep(1);
+          setJobId(null);
+          setJobState(null);
+          onJobsChanged();
+        };
+
+        const handleSaveToFolder = async () => {
+          setFolderSaving(true);
+          setFolderStatusMsg("Choose destination folder (an album subfolder will be created automatically)...");
+          try {
+            const res = await saveJobToLocalFolder(jobState, (saved, total, name) => {
+              setFolderStatusMsg(`Saving ${saved + 1}/${total}: ${name}`);
+            });
+            onMarkJobSaved(jobState.job_id);
+            setConfirmingReset(false);
+            setFolderStatusMsg(
+              `✅ Created folder "${res.folderName}" and saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} directly to your PC.`
+            );
+          } catch (err) {
+            if (err instanceof DOMException && err.name === "AbortError") {
+              setFolderStatusMsg(null);
+            } else {
+              setFolderStatusMsg(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+            }
+          } finally {
+            setFolderSaving(false);
+          }
+        };
+
         return (
           <div className="card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
@@ -745,13 +849,38 @@ export default function AlbumWizard({
                   {jobState.completed_tracks}/{jobState.total_tracks} tracks ·{" "}
                   <strong>{overallPct.toFixed(0)}%</strong>
                   {jobState.total_downloaded_mb ? ` · ${jobState.total_downloaded_mb.toFixed(2)} MB downloaded` : ""}
+                  {expiryText ? ` · ${expiryText}` : ""}
                 </div>
               </div>
 
-              {jobState.zip_ready && (
-                <a className="btn success" href={getJobDownloadUrl(jobState.job_id)}>
-                  ⬇ Download Complete Album (.zip{jobState.zip_size_mb ? ` · ${jobState.zip_size_mb.toFixed(1)} MB` : ""})
-                </a>
+              {(jobState.zip_ready || doneCount > 0) && (
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <a
+                    className="btn success"
+                    href={primaryTarget.url}
+                    download={primaryTarget.filename}
+                    onClick={() => {
+                      onMarkJobSaved(jobState.job_id);
+                      setConfirmingReset(false);
+                    }}
+                  >
+                    ⬇{" "}
+                    {primaryTarget.isSingleMp3
+                      ? "Download MP3"
+                      : `Download Complete Album (.zip${jobState.zip_size_mb ? ` · ${jobState.zip_size_mb.toFixed(1)} MB` : ""})`}
+                  </a>
+                  {canPickFolder && doneCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      disabled={folderSaving}
+                      onClick={handleSaveToFolder}
+                      title="Pick your Music or Downloads folder — creates an album subfolder and saves all MP3s inside automatically"
+                    >
+                      {folderSaving ? "Saving to Folder..." : "📁 Save to Album Folder"}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -789,7 +918,27 @@ export default function AlbumWizard({
 
             {jobState.status === "completed" && (
               <div className="banner success">
-                🎉 Ready! All MP3s include official ID3v2.3 tags and embedded album artwork. Files auto-clean from host staging in ~25 minutes.
+                <span>
+                  🎉 Ready! All MP3s include official ID3v2.3 tags and embedded album artwork (extracting the .zip creates an
+                  album folder automatically). Even if you leave this screen, you can re-download from{" "}
+                  <strong>⬇ Downloads</strong> in the top bar for ~25 minutes.
+                  {isJobSaved && " · ✓ Marked saved to your device."}
+                </span>
+                <button className="btn secondary small" type="button" onClick={onOpenDownloads}>
+                  Open Ready Downloads
+                </button>
+              </div>
+            )}
+
+            {autoDownloadNotice && (
+              <div className="banner info">
+                <span>ℹ️ {autoDownloadNotice}</span>
+              </div>
+            )}
+
+            {folderStatusMsg && (
+              <div className="banner info">
+                <span>{folderStatusMsg}</span>
               </div>
             )}
 
@@ -854,7 +1003,14 @@ export default function AlbumWizard({
                           : t.status}
                       </span>
                       {t.status === "done" && (
-                        <a className="btn secondary small" href={getJobDownloadUrl(jobState.job_id, t.index)}>
+                        <a
+                          className="btn secondary small"
+                          href={getJobDownloadUrl(jobState.job_id, t.index)}
+                          download={t.filename || undefined}
+                          onClick={() => {
+                            if (doneCount === 1) onMarkJobSaved(jobState.job_id);
+                          }}
+                        >
                           ⬇ MP3
                         </a>
                       )}
@@ -864,17 +1020,72 @@ export default function AlbumWizard({
               })}
             </div>
 
-            <button
-              className="btn secondary"
-              type="button"
-              onClick={() => {
-                setStep(1);
-                setJobId(null);
-                setJobState(null);
-              }}
-            >
-              Download Another Album
-            </button>
+            {confirmingReset ? (
+              <div className="confirm-leave-box">
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                  {jobState.status === "completed"
+                    ? `Confirm before leaving — did you save "${jobState.album_label}" to your device?`
+                    : `"${jobState.album_label}" is still downloading on the host PC.`}
+                </div>
+                <div style={{ fontSize: "0.86rem", opacity: 0.95 }}>
+                  {jobState.status === "completed"
+                    ? autoDownloadNotice
+                      ? "Auto-download was triggered, so check your device's Downloads folder first — or save it directly below. Even if you continue, the files remain accessible under ⬇ Downloads in the top bar for ~25 minutes."
+                      : "You haven't clicked Download yet. Save it now, or continue — the files will still remain accessible under ⬇ Downloads in the top bar for ~25 minutes."
+                    : "Leaving this view won't cancel the download — you can track progress and grab the files anytime from ⬇ Downloads in the top bar."}
+                </div>
+                <div className="confirm-leave-actions">
+                  {(jobState.zip_ready || doneCount > 0) && (
+                    <a
+                      className="btn success small"
+                      href={primaryTarget.url}
+                      download={primaryTarget.filename}
+                      onClick={() => {
+                        onMarkJobSaved(jobState.job_id);
+                        setConfirmingReset(false);
+                      }}
+                    >
+                      ⬇ {primaryTarget.isSingleMp3 ? "Save MP3 Now" : "Save Album (.zip) Now"}
+                    </a>
+                  )}
+                  {canPickFolder && doneCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn secondary small"
+                      disabled={folderSaving}
+                      onClick={handleSaveToFolder}
+                    >
+                      📁 Save to Album Folder
+                    </button>
+                  )}
+                  <button className="btn secondary small" type="button" onClick={resetToNewAlbum}>
+                    Continue to Another Album
+                  </button>
+                  <button className="btn secondary small" type="button" onClick={() => setConfirmingReset(false)}>
+                    Stay Here
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  className="btn secondary"
+                  type="button"
+                  onClick={() => {
+                    if (hasUnsavedFiles) {
+                      setConfirmingReset(true);
+                    } else {
+                      resetToNewAlbum();
+                    }
+                  }}
+                >
+                  Download Another Album
+                </button>
+                <button className="btn secondary" type="button" onClick={onOpenDownloads}>
+                  ⬇ Ready Downloads
+                </button>
+              </div>
+            )}
           </div>
         );
       })()}

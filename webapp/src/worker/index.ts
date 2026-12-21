@@ -30,9 +30,13 @@ import {
 import {
   ALBUM_TRACK_BATCH_SIZE,
   LONG_TRACK_THRESHOLD_SEC,
+  albumTitlesMatch,
   getChannelAuthenticityTier,
+  getDurationClosenessBucket,
   isLikelyFullAlbumVideo,
+  isLikelyLiveVideo,
   isNonOfficialJunk,
+  isOfficialLiveContext,
   normalizeTitleKey,
   titleMatchesTrack,
 } from "./services/utils";
@@ -488,11 +492,13 @@ app.post("/api/album/match", async (c) => {
   const scrapeByTrack = new Map(scrapePayload.results.map((r) => [String(r.track), r]));
 
   const fullAlbumPool = new Map<string, YouTubeCandidate>();
-  const scrapedEntries = albumData.tracks.map((t) => {
+  const preliminaryEntries = albumData.tracks.map((t) => {
     const scraped = scrapeByTrack.get(String(t.track)) || { candidates: [], skipped_history: 0 };
     const trackArtist = t.artist || albumData.artist;
     const expectedDur = t.duration_sec;
     const artistList = [trackArtist, albumData.artist];
+    const officialContext = `${t.title} ${albumData.album} ${albumData.edition || ""}`;
+    const wantsLive = isOfficialLiveContext(officialContext);
 
     const filtered: YouTubeCandidate[] = [];
     for (const cand of scraped.candidates) {
@@ -509,23 +515,20 @@ app.post("/api/album/match", async (c) => {
       if (!titleMatchesTrack(cand.title, t.title)) {
         continue;
       }
+      if (!wantsLive && isLikelyLiveVideo(cand.title, cand.channel, officialContext)) {
+        continue;
+      }
       filtered.push({
         ...cand,
-        auth_tier: getChannelAuthenticityTier(cand.channel, artistList),
+        auth_tier: getChannelAuthenticityTier(cand.channel, artistList, false),
       });
     }
 
     filtered.sort((a, b) => {
-      const tierDiff = (a.auth_tier ?? 1) - (b.auth_tier ?? 1);
+      const tierDiff = (a.auth_tier ?? 2) - (b.auth_tier ?? 2);
       if (tierDiff !== 0) return tierDiff;
-      const coarse = (dur: number | null) => {
-        if (!expectedDur || dur === null) return 0;
-        const minOk = Math.min(expectedDur - 60, expectedDur * 0.5);
-        const maxOk = Math.max(expectedDur + 60, expectedDur * 1.8);
-        return dur >= minOk && dur <= maxOk ? 0 : 1;
-      };
-      const coarseDiff = coarse(a.duration) - coarse(b.duration);
-      if (coarseDiff !== 0) return coarseDiff;
+      const durDiff = getDurationClosenessBucket(a.duration, expectedDur) - getDurationClosenessBucket(b.duration, expectedDur);
+      if (durDiff !== 0) return durDiff;
       return (b.views || 0) - (a.views || 0);
     });
 
@@ -533,9 +536,98 @@ app.post("/api/album/match", async (c) => {
       track: t.track,
       title: t.title,
       artist: trackArtist,
+      artistList,
+      officialContext,
+      wantsLive,
       duration_sec: expectedDur,
       candidates: filtered.slice(0, 8),
       skipped_history: scraped.skipped_history,
+    };
+  });
+
+  // Verify top candidates' watch-page descriptions (Art Track fingerprint, exact album name, hidden live flags)
+  // in a single fast parallel batch on the runner (~0.5-1.5s total).
+  const idsToVerify: string[] = [];
+  const seenVerify = new Set<string>();
+  for (const entry of preliminaryEntries) {
+    for (const cand of entry.candidates.slice(0, 3)) {
+      if (cand.id && !seenVerify.has(cand.id)) {
+        seenVerify.add(cand.id);
+        idsToVerify.push(cand.id);
+        if (idsToVerify.length >= 40) break;
+      }
+    }
+    if (idsToVerify.length >= 40) break;
+  }
+
+  let verifyMeta: Record<string, { is_art_track?: boolean; art_track_album?: string | null; desc_live?: boolean }> = {};
+  if (idsToVerify.length > 0) {
+    try {
+      const vr = await callRunner(c.env, "/yt-verify-candidates", {
+        method: "POST",
+        userEmail: email,
+        telemetry,
+        body: { video_ids: idsToVerify },
+        timeoutMs: 8000,
+      });
+      if (vr.ok) {
+        const parsedMeta = (await vr.json()) as {
+          meta?: Record<string, { is_art_track?: boolean; art_track_album?: string | null; desc_live?: boolean }>;
+        };
+        verifyMeta = parsedMeta.meta || {};
+      }
+    } catch {
+      // Non-fatal: proceed with title/channel/duration ranking if description probe fails
+    }
+  }
+
+  const scrapedEntries = preliminaryEntries.map((entry) => {
+    const enriched: YouTubeCandidate[] = [];
+    for (const cand of entry.candidates) {
+      const m = verifyMeta[cand.id];
+      const isArtTrack = Boolean(m?.is_art_track);
+      const artAlbum = m?.art_track_album || null;
+      const descLive = Boolean(m?.desc_live);
+      const isLive = isLikelyLiveVideo(cand.title, cand.channel, entry.officialContext, descLive, artAlbum);
+
+      // Drop hidden live videos and "- Topic" Art Tracks pulled from live albums when matching a studio album
+      if (!entry.wantsLive && isLive) {
+        continue;
+      }
+
+      const albumMatch = isArtTrack && albumTitlesMatch(artAlbum, albumData.album);
+      const authTier = getChannelAuthenticityTier(cand.channel, entry.artistList, isArtTrack);
+
+      enriched.push({
+        ...cand,
+        auth_tier: authTier,
+        is_art_track: isArtTrack,
+        art_track_album: artAlbum,
+        album_match: albumMatch,
+        is_live: isLive,
+      });
+    }
+
+    enriched.sort((a, b) => {
+      const albDiff = (b.album_match ? 1 : 0) - (a.album_match ? 1 : 0);
+      if (albDiff !== 0) return albDiff;
+      const tierDiff = (a.auth_tier ?? 2) - (b.auth_tier ?? 2);
+      if (tierDiff !== 0) return tierDiff;
+      const durDiff =
+        getDurationClosenessBucket(a.duration, entry.duration_sec) -
+        getDurationClosenessBucket(b.duration, entry.duration_sec);
+      if (durDiff !== 0) return durDiff;
+      return (b.views || 0) - (a.views || 0);
+    });
+
+    return {
+      track: entry.track,
+      title: entry.title,
+      artist: entry.artist,
+      wantsLive: entry.wantsLive,
+      duration_sec: entry.duration_sec,
+      candidates: enriched.slice(0, 8),
+      skipped_history: entry.skipped_history,
     };
   });
 
@@ -585,14 +677,17 @@ app.post("/api/album/match", async (c) => {
       }
     }
 
-    // Official-channel promotion/rescue guardrail
-    const isLiveTrack = e.title.toLowerCase().includes("live");
+    // Studio-master / official-channel promotion guardrail
+    const isLiveTrack = e.wantsLive;
+    const topTier = ranked[0]?.auth_tier ?? 2;
+    const topIsAlbumMatch = Boolean(ranked[0]?.album_match);
     const needsRescue =
-      (ranked.length === 0 && !isLiveTrack) || (ranked.length > 0 && (ranked[0].auth_tier ?? 1) > 0);
+      (ranked.length === 0 && !isLiveTrack) ||
+      (ranked.length > 0 && (!topIsAlbumMatch && topTier > 0));
     if (needsRescue) {
       for (const cand of e.candidates) {
-        if ((cand.auth_tier ?? 1) !== 0 || assignedPrimary.has(cand.id)) continue;
-        if (!isLiveTrack && cand.title.toLowerCase().includes("live")) continue;
+        if ((cand.auth_tier ?? 2) !== 0 || assignedPrimary.has(cand.id)) continue;
+        if (!isLiveTrack && cand.is_live) continue;
         if (e.duration_sec && cand.duration !== null) {
           const minOk = Math.min(e.duration_sec - 60, e.duration_sec * 0.5);
           const maxOk = Math.max(e.duration_sec + 60, e.duration_sec * 1.8);
@@ -665,12 +760,14 @@ app.post("/api/search/tracks", async (c) => {
     number?: number;
     ignore_history?: boolean;
     raw?: boolean;
+    prefer_studio?: boolean;
     date_from?: string | null;
     date_to?: string | null;
   };
   const query = (body.query || "").trim();
   const targetAmount = Math.max(1, Math.min(20, Number(body.number || 5)));
   const rawMode = Boolean(body.raw);
+  const preferStudio = body.prefer_studio !== false;
   const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
   const dateFrom = body.date_from && isoDateRe.test(body.date_from.trim()) ? body.date_from.trim() : null;
   const dateTo = body.date_to && isoDateRe.test(body.date_to.trim()) ? body.date_to.trim() : null;
@@ -716,7 +813,7 @@ app.post("/api/search/tracks", async (c) => {
   }
 
   const data = (await runnerResp.json()) as { candidates: YouTubeCandidate[] };
-  const pool = (data.candidates || []).slice(0, fetchAmount);
+  let pool = (data.candidates || []).slice(0, fetchAmount);
   if (pool.length === 0) {
     return c.json({
       looks_like_album: false,
@@ -725,6 +822,51 @@ app.post("/api/search/tracks", async (c) => {
       selected: [],
       raw_candidates: [],
     });
+  }
+
+  const wantsLiveQuery = !preferStudio || isOfficialLiveContext(query);
+  if (!wantsLiveQuery) {
+    // Fast title/channel live filter first
+    const nonLiveTitles = pool.filter((cand) => !isLikelyLiveVideo(cand.title, cand.channel, query));
+    if (nonLiveTitles.length > 0) {
+      pool = nonLiveTitles;
+    }
+
+    // Verify top candidates' watch-page descriptions (Art Track & hidden live descriptions)
+    const verifyIds = pool.slice(0, 12).map((p) => p.id).filter(Boolean);
+    if (verifyIds.length > 0) {
+      try {
+        const vr = await callRunner(c.env, "/yt-verify-candidates", {
+          method: "POST",
+          userEmail: email,
+          telemetry,
+          body: { video_ids: verifyIds },
+          timeoutMs: 6000,
+        });
+        if (vr.ok) {
+          const parsedMeta = (await vr.json()) as {
+            meta?: Record<string, { is_art_track?: boolean; art_track_album?: string | null; desc_live?: boolean }>;
+          };
+          const metaMap = parsedMeta.meta || {};
+          const enriched = pool.map((cand) => {
+            const m = metaMap[cand.id];
+            const isArt = Boolean(m?.is_art_track);
+            const artAlbum = m?.art_track_album || null;
+            const isLive = isLikelyLiveVideo(cand.title, cand.channel, query, Boolean(m?.desc_live), artAlbum);
+            return {
+              ...cand,
+              is_art_track: isArt,
+              art_track_album: artAlbum,
+              is_live: isLive,
+            };
+          });
+          const studioOnly = enriched.filter((cand) => !cand.is_live);
+          pool = studioOnly.length > 0 ? studioOnly : enriched;
+        }
+      } catch {
+        // Non-fatal: continue with title-filtered pool
+      }
+    }
   }
 
   async function enrichFinalDates(
@@ -783,7 +925,8 @@ app.post("/api/search/tracks", async (c) => {
     pool,
     query,
     targetAmount,
-    onTrackSearchUsage
+    onTrackSearchUsage,
+    preferStudio
   );
   const enrichedSelected = await enrichFinalDates(curated.selected);
   return c.json({
@@ -852,6 +995,23 @@ app.post("/api/jobs", async (c) => {
 
   logEvent("info", { event: "job_created", job_id: jobId, user: email, tracks: body.tracks.length });
   return c.json(await runnerResp.json(), 202);
+});
+
+app.get("/api/jobs", async (c) => {
+  const email = c.get("userName");
+  try {
+    const runnerResp = await callRunner(c.env, "/jobs", {
+      method: "GET",
+      userEmail: email,
+      timeoutMs: 4000,
+    });
+    if (!runnerResp.ok) {
+      return c.json({ jobs: [], runner_offline: true });
+    }
+    return c.json(await runnerResp.json());
+  } catch {
+    return c.json({ jobs: [], runner_offline: true });
+  }
 });
 
 app.get("/api/jobs/:id", async (c) => {

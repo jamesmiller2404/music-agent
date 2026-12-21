@@ -103,6 +103,10 @@ export interface YouTubeCandidate {
   upload_date?: string | null;
   url: string;
   auth_tier?: number;
+  is_art_track?: boolean;
+  art_track_album?: string | null;
+  album_match?: boolean;
+  is_live?: boolean;
 }
 
 export interface MatchedTrackPlanItem {
@@ -152,6 +156,7 @@ export interface JobTrackState {
 
 export interface JobStateResponse {
   job_id: string;
+  mode?: "album" | "tracks";
   album_label: string;
   status: "queued" | "running" | "completed" | "failed";
   stage?: string;
@@ -162,6 +167,9 @@ export interface JobStateResponse {
   zip_ready: boolean;
   zip_filename: string | null;
   zip_size_mb?: number | null;
+  created_at?: number | null;
+  finished_at?: number | null;
+  expires_in_sec?: number | null;
   tracks: JobTrackState[];
 }
 

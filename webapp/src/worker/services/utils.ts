@@ -197,22 +197,154 @@ export function titleMatchesTrack(ytTitle: string, officialTrackTitle: string): 
   return matched / checkWords.length >= 0.6;
 }
 
-export function getChannelAuthenticityTier(channel: string, artistNames: string[]): number {
+const OFFICIAL_LIVE_CONTEXT_RE =
+  /(?:[\[(]\s*live(?:\b|[\])\-/:,])|(?:[-–—|/:])\s*live(?:\b|$)|\blive\s+(?:at|in|from|on|@|version|performance|sessions?|concert|tour|album|ep|recording|lounge|(?:19|20)\d{2}|'\d{2})\b|\blive\s*$|\b(?:unplugged|in\s+concert|concert|tiny\s+desk|live\s+lounge|kexp|bootleg|mtv\s+unplugged)\b)/i;
+
+const STRUCTURAL_LIVE_PATTERNS: RegExp[] = [
+  /[\[(]\s*live(?:\b|[\])\-/:,])/i,
+  /(?:[-–—|/:])\s*live(?:\b|$)/i,
+  /\blive\s+(?:version|performance|session|sessions|video|audio|recording|track|tour|concert|set|medley|clip|footage|broadcast|take|album|ep|show|at|in|from|on|with|@|(?:19|20)\d{2}|'\d{2})\b/i,
+  /\b(?:official|acoustic|full|hd|4k|recorded|filmed|performed|concert)\s+live\b/i,
+  /\bunplugged\b/i,
+  /\btiny\s+desk\b/i,
+  /\bkexp\b/i,
+  /\blive\s+lounge\b/i,
+  /\baudiotree\b/i,
+  /\bcolors\s+show\b/i,
+  /\bjools\s+holland\b/i,
+  /\baustin\s+city\s+limits\b/i,
+  /\bin\s+concert\b/i,
+  /\bconcert\b/i,
+  /\bworld\s+tour\b/i,
+  /\btour\s+(?:19|20)\d{2}\b/i,
+  /\bencore\b/i,
+  /\bfestival\b/i,
+  /\bglastonbury\b/i,
+  /\bcoachella\b/i,
+  /\bwoodstock\b/i,
+  /\blive\s+aid\b/i,
+  /\bwembley\b/i,
+  /\bmadison\s+square\s+garden\b/i,
+  /\bred\s+rocks\b/i,
+  /\broyal\s+albert\s+hall\b/i,
+  /\bo2\s+arena\b/i,
+  /\b(?:jimmy\s+fallon|jimmy\s+kimmel|stephen\s+colbert|david\s+letterman|conan\s+o'?brien|graham\s+norton|saturday\s+night\s+live|snl)\b/i,
+];
+
+const LIVE_ONLY_CHANNELS = new Set([
+  "kexp",
+  "npr music",
+  "bbc radio 1",
+  "bbc radio 2",
+  "audiotree",
+  "colors",
+  "mahogany",
+  "vevo live",
+  "vevo dscvr",
+  "the tonight show starring jimmy fallon",
+  "jimmy kimmel live",
+  "the late show with stephen colbert",
+  "saturday night live",
+  "later... with jools holland",
+]);
+
+export function isOfficialLiveContext(text: string): boolean {
+  return OFFICIAL_LIVE_CONTEXT_RE.test(text || "");
+}
+
+export function isLikelyLiveVideo(
+  title: string,
+  channel: string,
+  officialContext = "",
+  descLive = false,
+  artTrackAlbum?: string | null
+): boolean {
+  if (isOfficialLiveContext(officialContext)) return false;
+  if (descLive) return true;
+
   const chLow = (channel || "").trim().toLowerCase();
+  if (chLow && LIVE_ONLY_CHANNELS.has(chLow)) return true;
+
+  const titleStr = title || "";
+  for (const pat of STRUCTURAL_LIVE_PATTERNS) {
+    if (pat.test(titleStr)) return true;
+  }
+
+  // Catch YouTube Music "- Topic" Art Tracks pulled from a Live Album by the same artist
+  if (artTrackAlbum) {
+    const alb = artTrackAlbum.trim();
+    if (/\blive\b/i.test(alb) || /\bunplugged\b/i.test(alb) || /\bin\s+concert\b/i.test(alb)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function albumTitlesMatch(
+  artTrackAlbum: string | null | undefined,
+  expectedAlbum: string | null | undefined
+): boolean {
+  if (!artTrackAlbum || !expectedAlbum) return false;
+  const clean = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[\[(][^)\]]*(?:remaster|deluxe|expanded|anniversary|edition|bonus|version|mono|stereo|original|soundtrack|motion\s+picture|\d{4})[^)\]]*[\])]/gi, " ")
+      .replace(/&/g, " and ")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+
+  const a = clean(artTrackAlbum);
+  const b = clean(expectedAlbum);
+  if (!a || !b) return false;
+  if (a === b || a.includes(b) || b.includes(a)) return true;
+
+  const stop = new Set(["the", "a", "an", "of", "in", "on", "to", "and", "at", "by", "for", "from", "original", "motion", "picture", "soundtrack", "score"]);
+  const wordsA = a.split(/\s+/).filter((w) => w.length >= 2 && !stop.has(w));
+  const wordsB = new Set(b.split(/\s+/).filter((w) => w.length >= 2 && !stop.has(w)));
+  if (wordsA.length === 0 || wordsB.size === 0) return false;
+  const overlap = wordsA.filter((w) => wordsB.has(w)).length;
+  return overlap / Math.min(wordsA.length, wordsB.size) >= 0.7;
+}
+
+export function getDurationClosenessBucket(
+  candidateDur: number | null | undefined,
+  expectedDur: number | null | undefined
+): number {
+  if (!expectedDur || expectedDur <= 0 || candidateDur === null || candidateDur === undefined) {
+    return 1;
+  }
+  const diff = Math.abs(candidateDur - expectedDur);
+  if (diff <= 5) return 0; // Exact studio master duration match
+  if (diff <= 15) return 1; // Minor silence / remaster fade difference
+  if (diff <= 45) return 2; // Music video / slight edit difference
+  return 3; // Likely live version, extended mix, or wrong edit
+}
+
+export function getChannelAuthenticityTier(
+  channel: string,
+  artistNames: string[],
+  isArtTrack = false
+): number {
+  const chLow = (channel || "").trim().toLowerCase();
+  // Tier 0: YouTube Music Art Tracks / "- Topic" distributor studio masters
+  if (isArtTrack || chLow.endsWith(" - topic")) return 0;
   if (!chLow) return 2;
-  if (chLow.endsWith(" - topic") || chLow.endsWith("vevo")) return 0;
-  if (TRUSTED_LABEL_CHANNELS.has(chLow)) return 0;
+
+  // Tier 1: Official Artist / VEVO / trusted label channels (may mix studio & official live videos)
+  if (chLow.endsWith("vevo")) return 1;
+  if (TRUSTED_LABEL_CHANNELS.has(chLow)) return 1;
 
   const normCh = chLow.replace(/[^a-z0-9]+/g, "");
   for (const artist of artistNames) {
     const normArt = (artist || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
     if (normArt.length >= 3) {
       if (normCh === normArt || normCh === `${normArt}official` || normCh === `${normArt}music`) {
-        return 0;
+        return 1;
       }
     }
   }
-  return 1;
+  return 2;
 }
 
 export function sleep(ms: number): Promise<void> {

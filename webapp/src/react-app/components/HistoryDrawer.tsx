@@ -8,6 +8,8 @@ interface HistoryDrawerProps {
   userEmail: string;
   allowLong: boolean;
   setAllowLong: (v: boolean) => void;
+  autoDownload: boolean;
+  setAutoDownload: (v: boolean) => void;
   showDebug: boolean;
   setShowDebug: (v: boolean) => void;
 }
@@ -18,6 +20,8 @@ export default function HistoryDrawer({
   userEmail,
   allowLong,
   setAllowLong,
+  autoDownload,
+  setAutoDownload,
   showDebug,
   setShowDebug,
 }: HistoryDrawerProps) {
@@ -64,6 +68,10 @@ export default function HistoryDrawer({
           <div className="muted" style={{ marginBottom: 10 }}>
             Signed in as <strong>{userEmail}</strong>
           </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, cursor: "pointer" }}>
+            <input type="checkbox" checked={autoDownload} onChange={(e) => setAutoDownload(e.target.checked)} />
+            <span>Auto-download album (.zip) / MP3 to device when finished</span>
+          </label>
           <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, cursor: "pointer" }}>
             <input type="checkbox" checked={allowLong} onChange={(e) => setAllowLong(e.target.checked)} />
             <span>Auto-include tracks longer than 10 minutes</span>

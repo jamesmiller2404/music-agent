@@ -9,6 +9,13 @@ import {
   searchCuratedTracks,
 } from "../api/client";
 import type { JobStateResponse, TrackSearchResponse } from "../types";
+import {
+  formatExpiryCountdown,
+  getPrimaryDownloadTarget,
+  saveJobToLocalFolder,
+  supportsDirectFolderSave,
+  triggerBrowserDownload,
+} from "../utils/downloadHelper";
 
 type DatePreset = "any" | "7d" | "30d" | "1y" | "custom";
 
@@ -28,20 +35,31 @@ function getDaysAgoIso(days: number): string {
 interface TrackSearchViewProps {
   runnerOnline: boolean;
   runnerPaused: boolean;
+  autoDownload: boolean;
   showDebug: boolean;
+  savedJobIds: Set<string>;
+  onMarkJobSaved: (jobId: string) => void;
+  onJobsChanged: () => void;
+  onOpenDownloads: () => void;
   onSwitchToAlbumMode: (query: string) => void;
 }
 
 export default function TrackSearchView({
   runnerOnline,
   runnerPaused,
+  autoDownload,
   showDebug,
+  savedJobIds,
+  onMarkJobSaved,
+  onJobsChanged,
+  onOpenDownloads,
   onSwitchToAlbumMode,
 }: TrackSearchViewProps) {
   const [query, setQuery] = useState("");
   const [count, setCount] = useState(5);
   const [ignoreHistory, setIgnoreHistory] = useState(false);
   const [rawMode, setRawMode] = useState(false);
+  const [preferStudio, setPreferStudio] = useState(true);
   const [datePreset, setDatePreset] = useState<DatePreset>("any");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -49,11 +67,17 @@ export default function TrackSearchView({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [jobId, setJobId] = useState<string | null>(null);
   const [jobState, setJobState] = useState<JobStateResponse | null>(null);
+  const [confirmingNewSearch, setConfirmingNewSearch] = useState(false);
+  const [autoDownloadNotice, setAutoDownloadNotice] = useState<string | null>(null);
+  const [folderSaving, setFolderSaving] = useState(false);
+  const [folderStatusMsg, setFolderStatusMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [searching, setSearching] = useState(false);
   const [cancelledNotice, setCancelledNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const autoDownloadedJobsRef = useRef<Set<string>>(new Set());
+  const canPickFolder = supportsDirectFolderSave();
 
   useEffect(() => {
     return () => {
@@ -88,7 +112,23 @@ export default function TrackSearchView({
         const s = await fetchJobState(jobId);
         if (!active) return;
         setJobState(s);
-        if (s.status === "completed" || s.status === "failed") active = false;
+        if (s.status === "completed" || s.status === "failed") {
+          active = false;
+          onJobsChanged();
+          if (
+            s.status === "completed" &&
+            autoDownload &&
+            (s.zip_ready || s.tracks.some((t) => t.status === "done")) &&
+            !autoDownloadedJobsRef.current.has(s.job_id)
+          ) {
+            autoDownloadedJobsRef.current.add(s.job_id);
+            const target = getPrimaryDownloadTarget(s);
+            triggerBrowserDownload(target.url, target.filename);
+            setAutoDownloadNotice(
+              `Automatic download started for "${target.filename}". Check your Downloads folder (if your browser blocked it, tap the green Download button above).`
+            );
+          }
+        }
       } catch (e) {
         if (active) setError(e instanceof Error ? e.message : String(e));
       }
@@ -101,7 +141,7 @@ export default function TrackSearchView({
       active = false;
       window.clearInterval(t);
     };
-  }, [jobId]);
+  }, [jobId, autoDownload, onJobsChanged]);
 
   function handleCancelSearch() {
     if (searchAbortRef.current) {
@@ -113,8 +153,7 @@ export default function TrackSearchView({
     setCancelledNotice(true);
   }
 
-  async function handleSearch(e: React.FormEvent) {
-    e.preventDefault();
+  async function executeSearch() {
     if (!query.trim()) return;
     if (dateFrom && dateTo && dateFrom > dateTo) {
       setError("Start date must be on or before end date.");
@@ -126,6 +165,9 @@ export default function TrackSearchView({
 
     setError(null);
     setCancelledNotice(false);
+    setConfirmingNewSearch(false);
+    setAutoDownloadNotice(null);
+    setFolderStatusMsg(null);
     setLoading(true);
     setSearching(true);
     setJobId(null);
@@ -138,7 +180,8 @@ export default function TrackSearchView({
         rawMode,
         dateFrom || undefined,
         dateTo || undefined,
-        controller.signal
+        controller.signal,
+        preferStudio
       );
       if (controller.signal.aborted) return;
       setResult(res);
@@ -158,11 +201,31 @@ export default function TrackSearchView({
     }
   }
 
+  async function handleSearch(e: React.FormEvent) {
+    e.preventDefault();
+    if (!query.trim()) return;
+    const hasUnsaved =
+      jobState &&
+      (jobState.status === "queued" ||
+        jobState.status === "running" ||
+        (jobState.status === "completed" &&
+          (jobState.zip_ready || jobState.tracks.some((t) => t.status === "done")) &&
+          !savedJobIds.has(jobState.job_id)));
+    if (hasUnsaved) {
+      setConfirmingNewSearch(true);
+      return;
+    }
+    await executeSearch();
+  }
+
   async function handleDownloadSelected() {
     if (!result) return;
     const chosen = result.selected.filter((s) => selectedIds.has(s.id));
     if (chosen.length === 0) return;
     setError(null);
+    setConfirmingNewSearch(false);
+    setAutoDownloadNotice(null);
+    setFolderStatusMsg(null);
     setLoading(true);
     try {
       const created = await createDownloadJob({
@@ -177,6 +240,8 @@ export default function TrackSearchView({
         })),
       });
       setJobId(created.job_id);
+      setJobState(null);
+      onJobsChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -320,6 +385,14 @@ export default function TrackSearchView({
         <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
           <input
             type="checkbox"
+            checked={preferStudio}
+            onChange={(e) => setPreferStudio(e.target.checked)}
+          />
+          Prefer studio recordings (exclude live versions)
+        </label>
+        <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+          <input
+            type="checkbox"
             checked={ignoreHistory}
             onChange={(e) => setIgnoreHistory(e.target.checked)}
           />
@@ -410,6 +483,14 @@ export default function TrackSearchView({
                         <div>
                           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                             <strong>{item.title}</strong>
+                            {item.is_art_track && (
+                              <span
+                                className="badge official"
+                                title={item.art_track_album ? `Album: ${item.art_track_album}` : "Official Studio Audio"}
+                              >
+                                Studio Audio
+                              </span>
+                            )}
                             {item.is_full_album && <span className="badge warn">Full Album/OST</span>}
                             {isLong && <span className="badge warn">&gt;10 min</span>}
                           </div>
@@ -452,6 +533,34 @@ export default function TrackSearchView({
                   ? Math.round((jobState.completed_tracks / jobState.total_tracks) * 100)
                   : 0;
             const activeTrack = jobState.tracks.find((t) => t.status === "downloading");
+            const doneCount = jobState.tracks.filter((t) => t.status === "done").length;
+            const primaryTarget = getPrimaryDownloadTarget(jobState);
+            const isJobSaved = savedJobIds.has(jobState.job_id);
+            const expiryText = formatExpiryCountdown(jobState.expires_in_sec);
+
+            const handleSaveToFolder = async () => {
+              setFolderSaving(true);
+              setFolderStatusMsg("Choose destination folder (a subfolder will be created automatically)...");
+              try {
+                const res = await saveJobToLocalFolder(jobState, (saved, total, name) => {
+                  setFolderStatusMsg(`Saving ${saved + 1}/${total}: ${name}`);
+                });
+                onMarkJobSaved(jobState.job_id);
+                setConfirmingNewSearch(false);
+                setFolderStatusMsg(
+                  `✅ Created folder "${res.folderName}" and saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} directly to your PC.`
+                );
+              } catch (err) {
+                if (err instanceof DOMException && err.name === "AbortError") {
+                  setFolderStatusMsg(null);
+                } else {
+                  setFolderStatusMsg(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+                }
+              } finally {
+                setFolderSaving(false);
+              }
+            };
+
             return (
               <div style={{ marginTop: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -460,22 +569,104 @@ export default function TrackSearchView({
                       Download Progress: {jobState.completed_tracks}/{jobState.total_tracks} · {overallPct.toFixed(0)}% (
                       {jobState.stage === "zipping" ? "PACKAGING ZIP" : jobState.status.toUpperCase()})
                     </strong>
-                    {jobState.total_downloaded_mb ? (
-                      <div className="muted" style={{ fontSize: "0.82rem" }}>
-                        {jobState.total_downloaded_mb.toFixed(2)} MB downloaded
-                      </div>
-                    ) : null}
+                    <div className="muted" style={{ fontSize: "0.82rem" }}>
+                      {jobState.total_downloaded_mb ? `${jobState.total_downloaded_mb.toFixed(2)} MB downloaded` : ""}
+                      {expiryText ? `${jobState.total_downloaded_mb ? " · " : ""}${expiryText}` : ""}
+                      {isJobSaved ? " · ✓ Saved to device" : ""}
+                    </div>
                   </div>
-                  {jobState.zip_ready && (
-                    <a className="btn success small" href={getJobDownloadUrl(jobState.job_id)}>
-                      ⬇ Download All (.zip{jobState.zip_size_mb ? ` · ${jobState.zip_size_mb.toFixed(1)} MB` : ""})
-                    </a>
+                  {(jobState.zip_ready || doneCount > 0) && (
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <a
+                        className="btn success small"
+                        href={primaryTarget.url}
+                        download={primaryTarget.filename}
+                        onClick={() => {
+                          onMarkJobSaved(jobState.job_id);
+                          setConfirmingNewSearch(false);
+                        }}
+                      >
+                        ⬇{" "}
+                        {primaryTarget.isSingleMp3
+                          ? "Download MP3"
+                          : `Download All (.zip${jobState.zip_size_mb ? ` · ${jobState.zip_size_mb.toFixed(1)} MB` : ""})`}
+                      </a>
+                      {canPickFolder && doneCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn secondary small"
+                          disabled={folderSaving}
+                          onClick={handleSaveToFolder}
+                        >
+                          {folderSaving ? "Saving..." : "📁 Save to Folder"}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
 
                 <div className="progress-bar-bg">
                   <div className="progress-bar-fill" style={{ width: `${overallPct}%` }} />
                 </div>
+
+                {autoDownloadNotice && (
+                  <div className="banner info">
+                    <span>ℹ️ {autoDownloadNotice}</span>
+                  </div>
+                )}
+
+                {folderStatusMsg && (
+                  <div className="banner info">
+                    <span>{folderStatusMsg}</span>
+                  </div>
+                )}
+
+                {confirmingNewSearch && (
+                  <div className="confirm-leave-box" style={{ marginBottom: 12 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                      Confirm before starting a new search — did you save these tracks?
+                    </div>
+                    <div style={{ fontSize: "0.86rem", opacity: 0.95 }}>
+                      Save them now below, or continue — they remain accessible under <strong>⬇ Downloads</strong> in the top
+                      bar for ~25 minutes.
+                    </div>
+                    <div className="confirm-leave-actions">
+                      {(jobState.zip_ready || doneCount > 0) && (
+                        <a
+                          className="btn success small"
+                          href={primaryTarget.url}
+                          download={primaryTarget.filename}
+                          onClick={() => {
+                            onMarkJobSaved(jobState.job_id);
+                            setConfirmingNewSearch(false);
+                          }}
+                        >
+                          ⬇ {primaryTarget.isSingleMp3 ? "Save MP3 Now" : "Save All (.zip) Now"}
+                        </a>
+                      )}
+                      {canPickFolder && doneCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn secondary small"
+                          disabled={folderSaving}
+                          onClick={handleSaveToFolder}
+                        >
+                          📁 Save to Folder
+                        </button>
+                      )}
+                      <button className="btn secondary small" type="button" onClick={() => void executeSearch()}>
+                        Continue New Search
+                      </button>
+                      <button
+                        className="btn secondary small"
+                        type="button"
+                        onClick={() => setConfirmingNewSearch(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {(jobState.status === "queued" || jobState.status === "running") && (
                   <div className="loading-banner" role="status" aria-live="polite" style={{ marginTop: 0 }}>
@@ -558,7 +749,14 @@ export default function TrackSearchView({
                               : t.status}
                           </span>
                           {t.status === "done" && (
-                            <a className="btn secondary small" href={getJobDownloadUrl(jobState.job_id, t.index)}>
+                            <a
+                              className="btn secondary small"
+                              href={getJobDownloadUrl(jobState.job_id, t.index)}
+                              download={t.filename || undefined}
+                              onClick={() => {
+                                if (doneCount === 1) onMarkJobSaved(jobState.job_id);
+                              }}
+                            >
                               ⬇ MP3
                             </a>
                           )}
@@ -567,6 +765,14 @@ export default function TrackSearchView({
                     );
                   })}
                 </div>
+
+                {jobState.status === "completed" && (
+                  <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                    <button className="btn secondary small" type="button" onClick={onOpenDownloads}>
+                      ⬇ Open Ready Downloads
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })()}
