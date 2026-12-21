@@ -18,10 +18,39 @@ export default function App() {
 
   const [tab, setTab] = useState<ActiveTab>("album");
   const [me, setMe] = useState<MeResponse | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+  const [showHealthPanel, setShowHealthPanel] = useState(false);
   const [albumSeed, setAlbumSeed] = useState<AlbumLaunchSeed | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [allowLong, setAllowLong] = useState(false);
   const [showDebug, setShowDebug] = useState(false);
+
+  const refreshHealth = React.useCallback(() => {
+    setCheckingHealth(true);
+    fetchMe()
+      .then(setMe)
+      .catch(() =>
+        setMe((prev) => ({
+          user_email: prev?.user_email || userName || "connecting...",
+          runner: {
+            online: false,
+            paused: false,
+            error: "Could not reach the web app API (/api/me).",
+            action: "Check that the web app server ('npm run dev') is running and reload the page.",
+            checks: [
+              {
+                id: "runner",
+                label: "Web App API",
+                status: "error",
+                summary: "Could not reach /api/me on the web app server.",
+                action: "Make sure 'npm run dev' is running in webapp/ (or check your internet connection if deployed) and click Re-check.",
+              },
+            ],
+          },
+        }))
+      )
+      .finally(() => setCheckingHealth(false));
+  }, [userName]);
 
   // Check authentication status once on load (never touches runner or Gemini until signed in)
   useEffect(() => {
@@ -47,20 +76,10 @@ export default function App() {
   // Poll /api/me only when authenticated
   useEffect(() => {
     if (!authenticated) return;
-    const refresh = () => {
-      fetchMe()
-        .then(setMe)
-        .catch(() =>
-          setMe((prev) => ({
-            user_email: prev?.user_email || userName || "connecting...",
-            runner: { online: false, paused: false },
-          }))
-        );
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 10000);
+    refreshHealth();
+    const timer = window.setInterval(refreshHealth, 10000);
     return () => window.clearInterval(timer);
-  }, [authenticated, userName]);
+  }, [authenticated, refreshHealth]);
 
   async function handleLogout() {
     await logoutSession().catch(() => {});
@@ -104,22 +123,34 @@ export default function App() {
   const runnerOnline = Boolean(me?.runner.online);
   const runnerPaused = Boolean(me?.runner.paused);
   const runnerBusy = Boolean(me?.runner.active_user);
+  const checks = me?.runner.checks || [];
+  const errorChecks = checks.filter((c) => c.status === "error");
+  const warnChecks = checks.filter((c) => c.status === "warn");
+  const failingChecks = [...errorChecks, ...warnChecks];
+  const ffmpegMissing = runnerOnline && me?.runner.ffmpeg_ready === false;
+  const tunnelWarn = runnerOnline && warnChecks.some((c) => c.id === "tunnel");
 
-  const statusDotClass = !runnerOnline
+  const statusDotClass = !runnerOnline || errorChecks.length > 0
     ? "offline"
     : runnerPaused
       ? "paused"
-      : runnerBusy
+      : runnerBusy || warnChecks.length > 0
         ? "busy"
         : "online";
 
   const statusLabel = !runnerOnline
     ? "Host PC Offline"
-    : runnerPaused
-      ? "Downloads Paused"
-      : runnerBusy
-        ? "Server Busy"
-        : "Server Online";
+    : ffmpegMissing
+      ? "FFmpeg Missing"
+      : errorChecks.length > 0
+        ? "Setup Issue"
+        : runnerPaused
+          ? "Downloads Paused"
+          : runnerBusy
+            ? "Server Busy"
+            : tunnelWarn
+              ? "Local Online (Tunnel Off)"
+              : "Server Online";
 
   function handlePickAlbumFromDisco(album: DiscographyAlbum, artistName: string) {
     setAlbumSeed({
@@ -150,10 +181,15 @@ export default function App() {
         </div>
 
         <div className="topbar-right">
-          <span className="status-pill" title={me?.runner.active_label || statusLabel}>
+          <button
+            type="button"
+            className="status-pill status-pill-btn"
+            onClick={() => setShowHealthPanel((v) => !v)}
+            title={me?.runner.active_label || "Click to view system health checks"}
+          >
             <span className={`status-dot ${statusDotClass}`} />
             {statusLabel}
-          </span>
+          </button>
           <span className="user-pill">{displayName}</span>
           <button className="btn secondary small" type="button" onClick={() => setDrawerOpen(true)}>
             History &amp; Settings
@@ -166,20 +202,110 @@ export default function App() {
         </div>
       </header>
 
-      {me && !runnerOnline && (
-        <div className="banner warn">
+      {me && failingChecks.length > 0 && (
+        <div className={`banner ${errorChecks.length > 0 ? "error" : "warn"} health-banner`}>
+          <div className="health-banner-body">
+            <div className="health-banner-title">
+              {errorChecks.length > 0
+                ? "⚠️ Action needed — one or more services are not running properly"
+                : "⚠️ Service notice — app is running locally with a warning"}
+            </div>
+            <ul className="health-issue-list">
+              {failingChecks.map((chk) => (
+                <li key={chk.id}>
+                  <strong>{chk.label}:</strong> {chk.summary}
+                  {chk.action && (
+                    <div className="health-action-hint">
+                      <strong>What to do:</strong> {chk.action}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="health-banner-actions">
+            <button
+              className="btn secondary small"
+              type="button"
+              onClick={refreshHealth}
+              disabled={checkingHealth}
+            >
+              {checkingHealth ? "Checking..." : "Re-check Now"}
+            </button>
+            <button
+              className="btn secondary small"
+              type="button"
+              onClick={() => setShowHealthPanel((v) => !v)}
+            >
+              {showHealthPanel ? "Hide Details" : "All Checks"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {me && failingChecks.length === 0 && !runnerOnline && (
+        <div className="banner error">
           <span>
-            ⚠️ The download server on the host PC is currently offline. You can still browse artists, editions, and
-            tracklists right now — check back when the host PC is awake to download MP3s.
+            ⚠️ {me.runner.error || "The download server on the host PC is currently offline."}
+            {me.runner.action ? ` ${me.runner.action}` : ""}
           </span>
         </div>
       )}
 
-      {me && runnerOnline && runnerPaused && (
-        <div className="banner warn">
-          <span>
-            ⏸️ The host has temporarily paused remote downloads. You can browse albums now and download once resumed.
-          </span>
+      {showHealthPanel && me && (
+        <div className="card health-card">
+          <div className="health-card-header">
+            <div>
+              <h3 style={{ margin: 0 }}>System Health Checks</h3>
+              <div className="muted" style={{ fontSize: "0.82rem", marginTop: 2 }}>
+                Connection mode:{" "}
+                <strong>
+                  {me.runner.transport === "vpc"
+                    ? "Cloudflare Workers VPC (Tunnel)"
+                    : "Direct Local Loopback (127.0.0.1)"}
+                </strong>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                className="btn secondary small"
+                type="button"
+                onClick={refreshHealth}
+                disabled={checkingHealth}
+              >
+                {checkingHealth ? "Checking..." : "Re-check"}
+              </button>
+              <button
+                className="btn secondary small"
+                type="button"
+                onClick={() => setShowHealthPanel(false)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          <div className="health-check-grid">
+            {checks.map((chk) => (
+              <div key={chk.id} className={`health-check-item ${chk.status}`}>
+                <div className="health-check-top">
+                  <span className={`status-dot ${chk.status === "ok" ? "online" : chk.status === "warn" ? "busy" : "offline"}`} />
+                  <strong>{chk.label}</strong>
+                  <span className={`badge ${chk.status === "ok" ? "official" : chk.status === "warn" ? "warn" : "danger"}`}>
+                    {chk.status === "ok" ? "OK" : chk.status === "warn" ? "Warning" : "Not Running"}
+                  </span>
+                </div>
+                <div className="muted" style={{ marginTop: 6, fontSize: "0.84rem" }}>
+                  {chk.summary}
+                </div>
+                {chk.action && (
+                  <div className="health-action-hint" style={{ marginTop: 6 }}>
+                    <strong>What to do:</strong> {chk.action}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

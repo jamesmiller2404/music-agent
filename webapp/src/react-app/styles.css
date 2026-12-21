@@ -87,6 +87,106 @@ a:hover {
   font-weight: 600;
   border: 1px solid var(--border);
   background: var(--surface-2);
+  color: var(--text);
+}
+
+.status-pill-btn {
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.status-pill-btn:hover {
+  border-color: var(--accent);
+}
+
+.health-banner {
+  align-items: flex-start;
+}
+
+.health-banner-body {
+  flex: 1;
+  min-width: 240px;
+}
+
+.health-banner-title {
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.health-issue-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.88rem;
+}
+
+.health-action-hint {
+  margin-top: 3px;
+  font-size: 0.84rem;
+  color: var(--text);
+  opacity: 0.92;
+}
+
+.health-banner-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.health-card {
+  padding: 16px 18px;
+}
+
+.health-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.health-check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.health-check-item {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.health-check-item.error {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.health-check-item.warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.07);
+}
+
+.health-check-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+}
+
+.health-check-top .badge {
+  margin-left: auto;
+}
+
+.badge.danger {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fecaca;
 }
 
 .status-dot {

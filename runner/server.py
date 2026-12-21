@@ -684,12 +684,48 @@ def _cleanup_loop() -> None:
             shutil.rmtree(STAGING_DIR / jid, ignore_errors=True)
 
 
+def _is_cloudflared_running() -> bool:
+    try:
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq cloudflared.exe", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                creationflags=creationflags,
+            )
+            return "cloudflared.exe" in (res.stdout or "").lower()
+        res = subprocess.run(["pgrep", "-x", "cloudflared"], capture_output=True, timeout=2)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     if not FFMPEG_DIR:
         print("❌ WARNING: FFmpeg/FFprobe not found! Set FFMPEG_LOCATION in .env or add ffmpeg/bin to PATH.")
     else:
         print(f"✅ FFmpeg detected at: {FFMPEG_DIR}")
+
+    if not RUNNER_SECRET:
+        print("⚠️ WARNING: RUNNER_SECRET is not set in .env — requests will not be authenticated.")
+    else:
+        print("✅ RUNNER_SECRET loaded from .env.")
+
+    tunnel_token = (os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
+    if tunnel_token:
+        if _is_cloudflared_running():
+            print("✅ Cloudflare Tunnel (cloudflared) is running.")
+        else:
+            print(
+                "⚠️ WARNING: CLOUDFLARE_TUNNEL_TOKEN is set in .env, but cloudflared is NOT running!\n"
+                "   Local dev (http://localhost:5173) works, but remote *.workers.dev users cannot reach this PC.\n"
+                "   Use runner\\start-runner.bat instead of 'python server.py' to start both together."
+            )
+    else:
+        print("ℹ️  CLOUDFLARE_TUNNEL_TOKEN not set — running in local-only mode.")
 
     print(f"📊 Live Host Monitor URL: {MONITOR_URL}")
     indicator.start_tray()

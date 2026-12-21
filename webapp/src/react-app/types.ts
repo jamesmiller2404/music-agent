@@ -1,10 +1,24 @@
+export type HealthCheckStatus = "ok" | "warn" | "error";
+
+export interface SystemCheckItem {
+  id: "runner" | "ffmpeg" | "tunnel" | "gemini" | "database";
+  label: string;
+  status: HealthCheckStatus;
+  summary: string;
+  action?: string;
+}
+
 export interface RunnerStatus {
   online: boolean;
   paused: boolean;
+  ffmpeg_ready?: boolean;
+  transport?: "local" | "vpc";
   active_user?: string | null;
   active_label?: string | null;
   queue_depth?: number;
   error?: string;
+  action?: string;
+  checks?: SystemCheckItem[];
 }
 
 export interface MeResponse {
