@@ -14,26 +14,46 @@ echo Starting Music Agent Local Windows Runner (http://127.0.0.1:8787)...
 echo Close this window or right-click the System Tray icon to stop.
 echo.
 
-if defined CLOUDFLARE_TUNNEL_TOKEN (
-    call :find_cloudflared
-    if defined CLOUDFLARED_EXE (
-        tasklist /FI "IMAGENAME eq cloudflared.exe" 2>nul | find /I "cloudflared.exe" >nul
-        if errorlevel 1 (
-            echo Starting Cloudflare Tunnel ^(%CLOUDFLARED_EXE%^)...
-            start "Cloudflare Tunnel" /min "%CLOUDFLARED_EXE%" tunnel run --token "%CLOUDFLARE_TUNNEL_TOKEN%"
-        ) else (
-            echo Cloudflare Tunnel ^(cloudflared.exe^) is already running.
-        )
-    ) else (
-        echo [WARNING] CLOUDFLARE_TUNNEL_TOKEN is set in .env, but cloudflared.exe was not found!
-        echo           Local dev ^(http://localhost:5173^) will work, but remote *.workers.dev users cannot connect.
-        echo           Install it with: winget install Cloudflare.cloudflared
-        echo.
-    )
-) else (
-    echo INFO: CLOUDFLARE_TUNNEL_TOKEN not set in .env - starting local runner only.
-)
+if not defined CLOUDFLARE_TUNNEL_TOKEN goto :no_token
 
+call :find_cloudflared
+if not defined CLOUDFLARED_EXE goto :missing_cloudflared
+
+tasklist /FI "IMAGENAME eq cloudflared.exe" 2>nul | find /I "cloudflared.exe" >nul
+if not errorlevel 1 goto :tunnel_already_running
+
+echo Starting Cloudflare Tunnel using "%CLOUDFLARED_EXE%"...
+start "Cloudflare Tunnel" /min "%CLOUDFLARED_EXE%" tunnel run --token "%CLOUDFLARE_TUNNEL_TOKEN%"
+timeout /t 2 /nobreak >nul
+tasklist /FI "IMAGENAME eq cloudflared.exe" 2>nul | find /I "cloudflared.exe" >nul
+if errorlevel 1 (
+    echo [WARNING] cloudflared.exe exited right after starting!
+    echo           Test it manually to see the error:
+    echo           "%CLOUDFLARED_EXE%" tunnel run --token YOUR_TOKEN
+    echo.
+) else (
+    echo Cloudflare Tunnel started successfully.
+    echo.
+)
+goto :start_python
+
+:tunnel_already_running
+echo Cloudflare Tunnel (cloudflared.exe) is already running.
+echo.
+goto :start_python
+
+:missing_cloudflared
+echo [WARNING] CLOUDFLARE_TUNNEL_TOKEN is set in .env, but cloudflared.exe was not found!
+echo           Local dev (http://localhost:5173) will work, but remote *.workers.dev users cannot connect.
+echo           Install it with: winget install Cloudflare.cloudflared
+echo.
+goto :start_python
+
+:no_token
+echo INFO: CLOUDFLARE_TUNNEL_TOKEN not set in .env - starting local runner only.
+echo.
+
+:start_python
 where python >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python was not found in PATH. Install Python 3 and retry.

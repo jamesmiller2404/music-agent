@@ -296,7 +296,11 @@ export async function getRunnerHealth(env: MusicAgentEnv, userEmail: string): Pr
 
   const primaryPromise = (async () => {
     try {
-      const resp = await callRunner(env, "/health", { method: "GET", userEmail, timeoutMs: 4000 });
+      const resp = await callRunner(env, "/health", {
+        method: "GET",
+        userEmail,
+        timeoutMs: transport === "vpc" ? 6500 : 4000,
+      });
       if (!resp.ok) {
         return { ok: false as const, status: resp.status };
       }
