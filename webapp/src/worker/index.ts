@@ -21,7 +21,6 @@ import {
   listUsers,
   recordDownloadedTrack,
   updateJobRecord,
-  updateUserPassword,
   type UserRow,
 } from "./db";
 import {
@@ -267,28 +266,30 @@ app.patch("/api/admin/users/:id", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { password?: string; is_active?: boolean; role?: "admin" | "user" };
   if (body.is_active !== undefined && typeof body.is_active !== "boolean") return c.json({ error: "is_active must be a boolean." }, 400);
   if (body.role !== undefined && body.role !== "admin" && body.role !== "user") return c.json({ error: "Invalid role." }, 400);
+
+  const nextActive = body.is_active ?? (target.is_active === 1);
+  const nextRole = body.role ?? target.role;
+  let nextPasswordHash = target.password_hash;
   if (body.password !== undefined) {
     const passwordError = validatePassword(String(body.password));
     if (passwordError) return c.json({ error: passwordError }, 400);
-    await updateUserPassword(c.env.DB, targetId, await hashPassword(String(body.password)));
+    nextPasswordHash = await hashPassword(String(body.password));
   }
-  if (body.is_active !== undefined) {
-    const active = Boolean(body.is_active);
-    const result = await c.env.DB.prepare(`
-      UPDATE users SET is_active = ?, auth_version = auth_version + 1
-      WHERE id = ? AND (? = 1 OR role != 'admin' OR is_active = 0
-        OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1) > 1)
-    `).bind(active ? 1 : 0, targetId, active ? 1 : 0).run();
-    if ((result.meta?.changes || 0) !== 1) return c.json({ error: "You cannot disable the last active administrator." }, 409);
-  }
-  if (body.role !== undefined && body.role !== target.role) {
-    if (body.role !== "admin" && body.role !== "user") return c.json({ error: "Invalid role." }, 400);
-    const result = await c.env.DB.prepare(`
-      UPDATE users SET role = ?, auth_version = auth_version + 1
-      WHERE id = ? AND (? = 'admin' OR role != 'admin' OR is_active = 0
-        OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1) > 1)
-    `).bind(body.role, targetId, body.role).run();
-    if ((result.meta?.changes || 0) !== 1) return c.json({ error: "You cannot demote the last active administrator." }, 409);
+
+  // Apply all requested changes in one statement. The last-active-admin condition
+  // is checked against the same update, so a rejected request cannot partially reset
+  // a password or change another account field.
+  const result = await c.env.DB.prepare(`
+    UPDATE users
+    SET password_hash = ?, is_active = ?, role = ?, auth_version = auth_version + 1
+    WHERE id = ? AND (
+      role != 'admin' OR is_active = 0 OR (? = 'admin' AND ? = 1)
+      OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1) > 1
+    )
+  `).bind(nextPasswordHash, nextActive ? 1 : 0, nextRole, targetId, nextRole, nextActive ? 1 : 0).run();
+
+  if ((result.meta?.changes || 0) !== 1) {
+    return c.json({ error: "You cannot disable or demote the last active administrator." }, 409);
   }
   return c.json({ user: safeUser((await getUserById(c.env.DB, targetId))!) });
 });
