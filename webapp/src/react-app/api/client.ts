@@ -43,6 +43,7 @@ export interface AuthStatusResponse {
   user_name: string | null;
   misconfigured?: boolean;
   setup_required?: boolean;
+  setup_enabled?: boolean;
   role?: "admin" | "user" | null;
 }
 
