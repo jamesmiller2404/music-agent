@@ -7,6 +7,7 @@ export interface UserRow {
   role: "admin" | "user";
   is_active: number;
   auth_version: number;
+  created_at?: string;
 }
 
 export interface HistoryRow {
