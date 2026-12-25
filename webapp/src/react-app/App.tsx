@@ -23,6 +23,7 @@ export default function App() {
   const [authRequired, setAuthRequired] = useState(true);
   const [authMisconfigured, setAuthMisconfigured] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
+  const [setupEnabled, setSetupEnabled] = useState(false);
   const [userRole, setUserRole] = useState<"admin" | "user" | null>(null);
   const [adminPanelOpen, setAdminPanelOpen] = useState(false);
   const [userName, setUserName] = useState<string | null>(null);
@@ -90,6 +91,7 @@ export default function App() {
         setAuthRequired(data.auth_required);
         setAuthMisconfigured(Boolean(data.misconfigured));
         setSetupRequired(Boolean(data.setup_required));
+        setSetupEnabled(Boolean(data.setup_enabled));
         setUserName(data.user_name);
         setUserRole(data.role || null);
       })
@@ -142,6 +144,7 @@ export default function App() {
         setUserName(s.user_name);
         setUserRole(s.role || null);
         setSetupRequired(Boolean(s.setup_required));
+        setSetupEnabled(Boolean(s.setup_enabled));
       })
       .catch(() => {});
   }
@@ -162,6 +165,7 @@ export default function App() {
       <LoginScreen
         misconfigured={authMisconfigured}
         setupRequired={setupRequired}
+        setupEnabled={setupEnabled}
         onSuccess={(name, role) => {
           setUserName(name);
           setUserRole(role);
