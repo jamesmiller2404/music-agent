@@ -52,11 +52,11 @@ export function fetchAuthStatus(): Promise<AuthStatusResponse> {
 }
 
 export function loginWithPassword(username: string, password: string): Promise<{ authenticated: boolean; user_name: string; role: "admin" | "user" }> {
-  return apiJson("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+  return apiJson<{ authenticated: boolean; user_name: string; role: "admin" | "user" }>("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
 }
 
 export function bootstrapAdmin(payload: { token: string; username: string; display_name: string; password: string }): Promise<{ authenticated: boolean; user_name: string; role: "admin" }> {
-  return apiJson("/api/auth/bootstrap", { method: "POST", body: JSON.stringify(payload) });
+  return apiJson<{ authenticated: boolean; user_name: string; role: "admin" }>("/api/auth/bootstrap", { method: "POST", body: JSON.stringify(payload) });
 }
 
 export interface AdminUser {
@@ -64,15 +64,15 @@ export interface AdminUser {
 }
 
 export function fetchAdminUsers(): Promise<{ users: AdminUser[] }> {
-  return apiJson("/api/admin/users");
+  return apiJson<{ users: AdminUser[] }>("/api/admin/users");
 }
 
 export function createAdminUser(payload: { username: string; display_name: string; password: string; role: "admin" | "user" }): Promise<{ user: AdminUser }> {
-  return apiJson("/api/admin/users", { method: "POST", body: JSON.stringify(payload) });
+  return apiJson<{ user: AdminUser }>("/api/admin/users", { method: "POST", body: JSON.stringify(payload) });
 }
 
 export function updateAdminUser(id: string, payload: { password?: string; is_active?: boolean; role?: "admin" | "user" }): Promise<{ user: AdminUser }> {
-  return apiJson(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) });
+  return apiJson<{ user: AdminUser }>(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) });
 }
 
 export function logoutSession(): Promise<{ ok: boolean }> {
