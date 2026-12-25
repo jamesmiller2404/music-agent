@@ -1561,7 +1561,7 @@ def monitor_dashboard():
       <span id="statusPill" class="pill"><span id="statusDot" class="dot idle"></span><span id="statusText">IDLE</span></span>
       <button id="pauseBtn" class="btn primary" onclick="togglePause()">Pause Remote Downloads</button>
       <button class="btn" onclick="clearLog()">Clear Activity Log</button>
-      <button id="shutdownBtn" class="btn danger" onclick="if(confirm('Shut down Music Agent? New requests will be blocked; accepted jobs will finish first, then the runner and its managed tunnel will stop.')){this.disabled=true;this.textContent='Draining jobs...';fetch('/monitor/shutdown?token='+encodeURIComponent(TOKEN),{method:'POST'}).catch(()=>{this.disabled=false;this.textContent='Shut Down Runner';alert('Shutdown request failed.')})}">Shut Down Runner</button>
+      <button id="shutdownBtn" class="btn danger" onclick="shutdownRunner()">Shut Down Runner</button>
     </div>
   </div>
 
@@ -1642,6 +1642,20 @@ function fmtNum(n) {{
 }}
 function barClass(pct) {{
   return pct >= 85 ? "bar-fill danger" : pct >= 60 ? "bar-fill warn" : "bar-fill";
+}}
+async function shutdownRunner() {{
+  if (!confirm("Shut down Music Agent? New requests will be blocked; accepted jobs will finish first, then the runner and its managed Cloudflare Tunnel will stop.")) return;
+  const btn = document.getElementById("shutdownBtn");
+  btn.disabled = true;
+  btn.textContent = "Draining jobs...";
+  try {{
+    const response = await fetch("/monitor/shutdown?token=" + encodeURIComponent(TOKEN), {{ method: "POST" }});
+    if (!response.ok) throw new Error("Shutdown request failed");
+  }} catch (error) {{
+    btn.disabled = false;
+    btn.textContent = "Shut Down Runner";
+    alert("Could not request shutdown. The runner is still running.");
+  }}
 }}
 async function refresh() {{
   try {{
