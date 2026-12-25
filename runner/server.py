@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from indicator import ActivityIndicator, GeminiUsageTracker
+from safe_urls import canonicalize_youtube_url, download_cover_jpg, validate_artwork_url, youtube_video_id
 
 # Load root .env (shares FFMPEG_LOCATION / RUNNER_SECRET cleanly with CLI)
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -442,21 +443,6 @@ def yt_search_flat(query: str, fetch_amount: int, history_ids: set[str]) -> tupl
     return candidates, skipped_history
 
 
-def download_cover_jpg(url: str, dest_path: Path) -> Optional[Path]:
-    if not url:
-        return None
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = resp.read()
-            if len(data) < 1024:
-                return None
-            dest_path.write_bytes(data)
-            return dest_path
-    except Exception:
-        return None
-
-
 def embed_cover_into_mp3(mp3_path: Path, cover_path: Path) -> bool:
     if not (mp3_path.is_file() and cover_path.is_file() and FFMPEG_DIR):
         return False
@@ -495,6 +481,8 @@ def download_single_track_mp3(
     cover_path: Optional[Path],
     on_progress: Optional[Any] = None,
 ) -> Optional[Path]:
+    # Defense in depth: never pass arbitrary caller-supplied URLs to yt-dlp.
+    url = canonicalize_youtube_url(url)
     safe_stem = sanitize_filename(filename_stem)
     out_template = str(dest_dir / f"{safe_stem.replace('%', '%%')}.%(ext)s")
     expected_mp3 = dest_dir / f"{safe_stem}.mp3"
@@ -1162,6 +1150,19 @@ def create_job(
 
     if not x_user_id.strip():
         raise HTTPException(status_code=401, detail="Authenticated user identity is required.")
+    if not req.tracks or len(req.tracks) > 100:
+        raise HTTPException(status_code=400, detail="A job must contain between 1 and 100 tracks.")
+    try:
+        artwork_url = validate_artwork_url(req.artwork_url) if req.artwork_url else None
+        normalized_tracks = []
+        for track in req.tracks:
+            if not track.urls or len(track.urls) > 3:
+                raise ValueError("Each track must contain between 1 and 3 YouTube candidate URLs.")
+            safe_urls = [canonicalize_youtube_url(url) for url in track.urls]
+            normalized_tracks.append((track, safe_urls, [youtube_video_id(url) for url in safe_urls]))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     job_record = {
         "job_id": req.job_id,
         "user_id": x_user_id,
@@ -1170,7 +1171,7 @@ def create_job(
         "album_label": req.album_label,
         "artist": req.artist,
         "year": req.year,
-        "artwork_url": req.artwork_url,
+        "artwork_url": artwork_url,
         "telemetry": telemetry,
         "status": "queued",
         "stage": "queued",
@@ -1188,8 +1189,8 @@ def create_job(
                 "artist": t.artist,
                 "album": t.album,
                 "year": t.year,
-                "urls": t.urls,
-                "video_ids": t.video_ids,
+                "urls": safe_urls,
+                "video_ids": safe_video_ids,
                 "status": "queued",
                 "stage": "queued",
                 "percent": 0.0,
@@ -1203,7 +1204,7 @@ def create_job(
                 "downloaded_video_id": None,
                 "error": None,
             }
-            for i, t in enumerate(req.tracks)
+            for i, (t, safe_urls, safe_video_ids) in enumerate(normalized_tracks)
         ],
     }
 
