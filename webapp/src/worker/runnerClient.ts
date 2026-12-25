@@ -83,12 +83,14 @@ function buildRunnerRequestInit(
     method?: string;
     body?: unknown;
     userEmail: string;
+    userId?: string;
     telemetry?: ClientTelemetry;
     timeoutMs?: number;
   }
 ): RequestInit {
   const headers = new Headers();
   headers.set("X-User-Email", options.userEmail);
+  if (options.userId) headers.set("X-User-ID", options.userId);
   if (env.RUNNER_SECRET) {
     headers.set("X-Runner-Secret", env.RUNNER_SECRET);
   }
@@ -122,6 +124,7 @@ export async function callRunner(
     method?: string;
     body?: unknown;
     userEmail: string;
+    userId?: string;
     telemetry?: ClientTelemetry;
     timeoutMs?: number;
   }
