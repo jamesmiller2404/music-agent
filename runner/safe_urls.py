@@ -221,7 +221,15 @@ def download_cover_jpg(url: str, dest_path: Path) -> Optional[Path]:
                 return None
 
         # Decode and re-encode so mislabeled, malformed, or oversized images are rejected.
+        expected_formats = {
+            "image/jpeg": "JPEG",
+            "image/png": "PNG",
+            "image/webp": "WEBP",
+        }
+
         with Image.open(io.BytesIO(chunks)) as source:
+            if source.format != expected_formats[content_type]:
+                return None
             if source.width < 1 or source.height < 1 or source.width * source.height > _MAX_ARTWORK_PIXELS:
                 return None
             source.verify()

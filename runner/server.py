@@ -25,7 +25,7 @@ import yt_dlp
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from indicator import ActivityIndicator, GeminiUsageTracker
 from safe_urls import canonicalize_youtube_url, download_cover_jpg, validate_artwork_url, youtube_video_id
@@ -600,6 +600,11 @@ def _request_shutdown():
 indicator = ActivityIndicator(monitor_url=MONITOR_URL, on_quit=_request_shutdown)
 
 
+def _job_staging_dir(job_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
+        raise ValueError("Invalid job identifier.")
+    return STAGING_DIR / job_id
+
 def _process_job(job_id: str) -> None:
     with jobs_lock:
         job = jobs_store.get(job_id)
@@ -612,7 +617,7 @@ def _process_job(job_id: str) -> None:
         telemetry = job.get("telemetry") or {}
         total = len(job["tracks"])
 
-    job_dir = STAGING_DIR / job_id
+    job_dir = _job_staging_dir(job_id)
     job_dir.mkdir(parents=True, exist_ok=True)
     indicator.set_activity(
         user_email,
@@ -633,13 +638,16 @@ def _process_job(job_id: str) -> None:
     print(f"🎵 [ACTIVE] {user_email} ({telemetry.get('ip', '?')} / {telemetry.get('location', '?')}) started '{album_label}' ({total} tracks)")
 
     cover_path: Optional[Path] = None
-    if job.get("artwork_url"):
-        cover_path = download_cover_jpg(job["artwork_url"], job_dir / ".album_cover.jpg")
-
     completed_files: list[Path] = []
     downloaded_ids: set[str] = set()
 
     try:
+        if job.get("artwork_url"):
+            cover_path = download_cover_jpg(
+                job["artwork_url"],
+                job_dir / ".album_cover.jpg",
+            )
+
         for idx, track_item in enumerate(job["tracks"], 1):
             with jobs_lock:
                 track_item["status"] = "downloading"
@@ -819,7 +827,7 @@ def _cleanup_loop() -> None:
             for jid in expired_ids:
                 jobs_store.pop(jid, None)
         for jid in expired_ids:
-            shutil.rmtree(STAGING_DIR / jid, ignore_errors=True)
+            shutil.rmtree(_job_staging_dir(jid), ignore_errors=True)
 
 
 def _is_cloudflared_running() -> bool:
@@ -957,21 +965,21 @@ class YtSearchBatchReq(BaseModel):
 
 class JobTrackReq(BaseModel):
     track: Optional[int] = None
-    title: str
-    artist: Optional[str] = None
-    album: Optional[str] = None
+    title: str = Field(min_length=1, max_length=300)
+    artist: Optional[str] = Field(default=None, max_length=200)
+    album: Optional[str] = Field(default=None, max_length=200)
     year: Optional[int] = None
     urls: list[str]
     video_ids: list[str] = []
 
 
 class CreateJobReq(BaseModel):
-    job_id: str
+    job_id: str = Field(min_length=1, max_length=64)
     mode: str = "album"
-    album_label: str
-    artist: Optional[str] = None
+    album_label: str = Field(min_length=1, max_length=200)
+    artist: Optional[str] = Field(default=None, max_length=200)
     year: Optional[int] = None
-    artwork_url: Optional[str] = None
+    artwork_url: Optional[str] = Field(default=None, max_length=4096)
     tracks: list[JobTrackReq]
 
 
@@ -1150,6 +1158,10 @@ def create_job(
 
     if not x_user_id.strip():
         raise HTTPException(status_code=401, detail="Authenticated user identity is required.")
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", req.job_id):
+        raise HTTPException(status_code=400, detail="Invalid job identifier.")
+
     if not req.tracks or len(req.tracks) > 100:
         raise HTTPException(status_code=400, detail="A job must contain between 1 and 100 tracks.")
     try:
