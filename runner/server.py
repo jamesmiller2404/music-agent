@@ -1313,11 +1313,11 @@ def get_job(job_id: str, x_user_email: str = Header(default="remote-user")):
 def download_job_output(
     job_id: str,
     track: Optional[int] = Query(default=None),
-    x_user_email: str = Header(default="remote-user"),
+    x_user_id: str = Header(...),
 ):
     with jobs_lock:
         job = jobs_store.get(job_id)
-        if not job or job["user_email"] != x_user_email:
+        if not job or job["user_id"] != x_user_id:
             raise HTTPException(status_code=404, detail="Job not found.")
 
         if track is not None:
