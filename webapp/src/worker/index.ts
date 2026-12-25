@@ -74,11 +74,6 @@ import {
 
 const app = new Hono<{ Bindings: MusicAgentEnv; Variables: { userName: string; userId: string; userRole: "admin" | "user" } }>();
 
-function isLocalhostRequest(request: Request): boolean {
-  const host = new URL(request.url).hostname;
-  return host === "localhost" || host === "127.0.0.1";
-}
-
 function logEvent(level: "info" | "error", payload: Record<string, unknown>) {
   const line = JSON.stringify({ ts: new Date().toISOString(), ...payload });
   if (level === "error") console.error(line);
@@ -88,6 +83,11 @@ function logEvent(level: "info" | "error", payload: Record<string, unknown>) {
 // ---------------------------------------------------------------------------
 // Individual Account Authentication + First Administrator Bootstrap
 // ---------------------------------------------------------------------------
+function isSameOriginRequest(request: Request): boolean {
+  const origin = request.headers.get("Origin");
+  return !origin || origin === new URL(request.url).origin;
+}
+
 function sessionSecret(env: MusicAgentEnv): string | null {
   const secret = (env.SESSION_SECRET || "").trim();
   return secret.length >= 32 ? secret : null;
@@ -148,6 +148,7 @@ app.get("/api/auth/status", async (c) => {
 });
 
 app.post("/api/auth/bootstrap", async (c) => {
+  if (!isSameOriginRequest(c.req.raw)) return c.json({ error: "Cross-origin request rejected." }, 403);
   const configuredToken = (c.env.INITIAL_ADMIN_SETUP_TOKEN || "").trim();
   if (!configuredToken) return c.json({ error: "Initial administrator setup is not enabled." }, 404);
   if (await countUsers(c.env.DB)) return c.json({ error: "An administrator has already been initialized." }, 409);
@@ -175,6 +176,7 @@ app.post("/api/auth/bootstrap", async (c) => {
 });
 
 app.post("/api/auth/login", async (c) => {
+  if (!isSameOriginRequest(c.req.raw)) return c.json({ error: "Cross-origin request rejected." }, 403);
   const secret = sessionSecret(c.env);
   if (!secret) return c.json({ error: "SESSION_SECRET is not configured correctly." }, 503);
   const telemetry = extractClientTelemetry(c.req.raw);
@@ -197,12 +199,16 @@ app.post("/api/auth/login", async (c) => {
 });
 
 app.post("/api/auth/logout", (c) => {
+  if (!isSameOriginRequest(c.req.raw)) return c.json({ error: "Cross-origin request rejected." }, 403);
   c.header("Set-Cookie", clearSessionCookieHeader(new URL(c.req.url).protocol === "https:"));
   return c.json({ ok: true });
 });
 
 app.use("/api/*", async (c, next) => {
   if (c.req.path.startsWith("/api/auth/")) return next();
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(c.req.method) && !isSameOriginRequest(c.req.raw)) {
+    return c.json({ error: "Cross-origin request rejected." }, 403);
+  }
   const secret = sessionSecret(c.env);
   if (!secret) return c.json({ error: "SESSION_SECRET is not configured correctly." }, 503);
   const session = await verifySessionFromRequest(c.req.raw, secret);
@@ -266,19 +272,21 @@ app.patch("/api/admin/users/:id", async (c) => {
   }
   if (body.is_active !== undefined) {
     const active = Boolean(body.is_active);
-    if (!active && target.role === "admin" && target.is_active === 1) {
-      const admins = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1").first<{ count: number }>();
-      if (Number(admins?.count || 0) <= 1) return c.json({ error: "You cannot disable the last active administrator." }, 409);
-    }
-    await updateUserStatus(c.env.DB, targetId, active);
+    const result = await c.env.DB.prepare(`
+      UPDATE users SET is_active = ?, auth_version = auth_version + 1
+      WHERE id = ? AND (? = 1 OR role != 'admin' OR is_active = 0
+        OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1) > 1)
+    `).bind(active ? 1 : 0, targetId, active ? 1 : 0).run();
+    if ((result.meta?.changes || 0) !== 1) return c.json({ error: "You cannot disable the last active administrator." }, 409);
   }
   if (body.role !== undefined && body.role !== target.role) {
     if (body.role !== "admin" && body.role !== "user") return c.json({ error: "Invalid role." }, 400);
-    if (body.role === "user" && target.role === "admin" && target.is_active === 1) {
-      const admins = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1").first<{ count: number }>();
-      if (Number(admins?.count || 0) <= 1) return c.json({ error: "You cannot demote the last active administrator." }, 409);
-    }
-    await c.env.DB.prepare("UPDATE users SET role = ?, auth_version = auth_version + 1 WHERE id = ?").bind(body.role, targetId).run();
+    const result = await c.env.DB.prepare(`
+      UPDATE users SET role = ?, auth_version = auth_version + 1
+      WHERE id = ? AND (? = 'admin' OR role != 'admin' OR is_active = 0
+        OR (SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1) > 1)
+    `).bind(body.role, targetId, body.role).run();
+    if ((result.meta?.changes || 0) !== 1) return c.json({ error: "You cannot demote the last active administrator." }, 409);
   }
   return c.json({ user: safeUser((await getUserById(c.env.DB, targetId))!) });
 });
@@ -873,7 +881,7 @@ app.post("/api/search/tracks", async (c) => {
     return c.json({ error: "GEMINI_API_KEY secret is not configured." }, 500);
   }
 
-  const historyIds = body.ignore_history ? new Set<string>() : await getUserHistoryIds(c.env.DB, email);
+  const historyIds = body.ignore_history ? new Set<string>() : await getUserHistoryIds(c.env.DB, c.get("userId"));
   const hasDateFilter = Boolean(dateFrom || dateTo);
 
   // Fast path: when no date range filter is active, avoid downloading watch pages for all candidates upfront;
