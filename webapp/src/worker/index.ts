@@ -223,13 +223,8 @@ app.use("/api/*", async (c, next) => {
   await next();
 });
 
-function requireAdmin(c: { get: (key: "userRole") => "admin" | "user"; json: (data: unknown, status?: number) => Response }) {
-  return c.get("userRole") === "admin" ? null : c.json({ error: "Administrator access required." }, 403);
-}
-
 app.get("/api/admin/users", async (c) => {
-  const denied = requireAdmin(c);
-  if (denied) return denied;
+  if (c.get("userRole") !== "admin") return c.json({ error: "Administrator access required." }, 403);
   return c.json({ users: await listUsers(c.env.DB) });
 });
 
