@@ -32,7 +32,7 @@ npm install
 cp .dev.vars.example .dev.vars
 ```
 
-Edit `webapp/.dev.vars`:
+Edit `webapp/.dev.vars` and remove any leftover `APP_PASSWORD` line from an earlier version:
 
 - `GEMINI_API_KEY`: your Gemini API key.
 - `RUNNER_SECRET`: exactly the same value as the root `.env`.
@@ -74,9 +74,10 @@ npm run db:migrate:remote
 
 ### 3. Configure Worker secrets
 
-Set the secrets individually:
+Set the secrets individually. The old shared-passcode secret is no longer used; remove it if it exists:
 
 ```bash
+npx wrangler secret delete APP_PASSWORD
 npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put RUNNER_SECRET
 npx wrangler secret put SESSION_SECRET
