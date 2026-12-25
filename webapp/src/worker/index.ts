@@ -1044,6 +1044,7 @@ app.post("/api/search/tracks", async (c) => {
 // ---------------------------------------------------------------------------
 app.post("/api/jobs", async (c) => {
   const email = c.get("userName");
+  const userId = c.get("userId");
   const telemetry = extractClientTelemetry(c.req.raw);
   const body = (await c.req.json()) as {
     mode: "album" | "tracks";
@@ -1067,16 +1068,17 @@ app.post("/api/jobs", async (c) => {
   }
 
   const jobId = crypto.randomUUID();
+  const mode = body.mode === "tracks" ? "tracks" : "album";
   let runnerResp: Response;
   try {
     runnerResp = await callRunner(c.env, "/jobs", {
       method: "POST",
       userEmail: email,
-      userId: c.get("userId"),
+      userId,
       telemetry,
       body: {
         job_id: jobId,
-        mode: body.mode === "tracks" ? "tracks" : "album",
+        mode,
         album_label: String(body.album_label || "Download").slice(0, 180),
         artist: body.artist,
         year: body.year,
@@ -1099,8 +1101,8 @@ app.post("/api/jobs", async (c) => {
 
   await createJobRecord(c.env.DB, {
     id: jobId,
-    user_id: c.get("userId"),
-    mode: body.mode || "album",
+    user_id: userId,
+    mode,
     album_label: body.album_label || "Download",
     total_tracks: body.tracks.length,
   });
@@ -1137,7 +1139,7 @@ app.get("/api/jobs/:id", async (c) => {
     runnerResp = await callRunner(c.env, `/jobs/${encodeURIComponent(jobId)}`, {
       method: "GET",
       userEmail: email,
-      userId: c.get("userId"),
+      userId,
     });
   } catch {
     return c.json({ error: "Host PC download server is offline." }, 503);
