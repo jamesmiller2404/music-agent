@@ -153,8 +153,12 @@ app.post("/api/auth/bootstrap", async (c) => {
   if (await countUsers(c.env.DB)) return c.json({ error: "An administrator has already been initialized." }, 409);
   const secret = sessionSecret(c.env);
   if (!secret) return c.json({ error: "SESSION_SECRET must be configured (at least 32 characters)." }, 503);
+  const telemetry = extractClientTelemetry(c.req.raw);
+  const rate = await consumeLoginAttempt(c.env.DB, telemetry.ip);
+  if (!rate.allowed) return c.json({ error: `Too many setup attempts. Try again in ${rate.retryAfterSec} seconds.` }, 429);
   const body = (await c.req.json().catch(() => ({}))) as { token?: string; username?: string; display_name?: string; password?: string };
-  if (!await constantTimeStringEqual(String(body.token || ""), configuredToken)) return c.json({ error: "Invalid setup token." }, 401);
+  const setupToken = String(body.token || "");
+  if (setupToken.length > 256 || !await constantTimeStringEqual(setupToken, configuredToken)) return c.json({ error: "Invalid setup token." }, 401);
   const username = String(body.username || "").trim();
   const normalized = normalizeUsername(username);
   if (!normalized) return c.json({ error: "Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens." }, 400);
@@ -170,6 +174,7 @@ app.post("/api/auth/bootstrap", async (c) => {
     SELECT ?, ?, ?, ?, ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users)
   `).bind(id, username, normalized, displayName, passwordHash).run();
   if ((result.meta?.changes || 0) !== 1) return c.json({ error: "Administrator setup has already been completed." }, 409);
+  await clearLoginAttempts(c.env.DB, telemetry.ip);
   c.header("Set-Cookie", await createSessionCookieHeader(id, 1, secret, new URL(c.req.url).protocol === "https:"));
   return c.json({ authenticated: true, user_name: displayName, role: "admin" }, 201);
 });
@@ -183,8 +188,9 @@ app.post("/api/auth/login", async (c) => {
   if (!rate.allowed) return c.json({ error: `Too many login attempts. Try again in ${rate.retryAfterSec} seconds.` }, 429);
   const body = (await c.req.json().catch(() => ({}))) as { username?: string; password?: string };
   const username = normalizeUsername(String(body.username || ""));
+  const password = String(body.password || "");
   const user = username ? await getUserByUsername(c.env.DB, username) : null;
-  const valid = Boolean(user && user.is_active === 1 && await verifyPassword(String(body.password || ""), user.password_hash));
+  const valid = Boolean(user && user.is_active === 1 && password.length <= 128 && await verifyPassword(password, user.password_hash));
   if (!valid || !user) {
     logEvent("error", { event: "login_failed", attempted_username: username || "invalid", ip: telemetry.ip, loc: telemetry.location });
     c.executionCtx.waitUntil(reportActivityToRunner(c.env, username || "Unknown", telemetry, "Failed Login Attempt", "Invalid credentials", "Blocked (401)"));
