@@ -674,9 +674,10 @@ def _finish_shutdown_when_queue_empty() -> None:
 
 
 def _begin_shutdown() -> None:
-    if shutdown_requested.is_set():
-        return
-    shutdown_requested.set()
+    with jobs_lock:
+        if shutdown_requested.is_set():
+            return
+        shutdown_requested.set()
     print("🛑 Shutdown requested. New requests are blocked; accepted jobs will finish before exit.")
     threading.Thread(target=_finish_shutdown_when_queue_empty, daemon=True).start()
 
@@ -1308,10 +1309,12 @@ def create_job(
     }
 
     with jobs_lock:
+        if shutdown_requested.is_set():
+            raise HTTPException(status_code=503, detail="Runner is shutting down and is not accepting new downloads.")
         if req.job_id in jobs_store:
             raise HTTPException(status_code=409, detail="Duplicate job identifier.")
         jobs_store[req.job_id] = job_record
-    job_queue.put(req.job_id)
+        job_queue.put(req.job_id)
     indicator.set_queue_depth(job_queue.qsize())
 
     return {
@@ -1649,7 +1652,7 @@ async function refresh() {{
     const state = isActive ? "active" : (d.paused ? "paused" : "idle");
     document.getElementById("statusDot").className = "dot " + state;
     document.getElementById("statusText").textContent = d.shutting_down ? "SHUTTING DOWN" : (isActive ? "ACTIVE" : (d.paused ? "PAUSED" : "ONLINE / IDLE"));
-    if (d.shutting_down) { const b = document.getElementById("shutdownBtn"); b.disabled = true; b.textContent = "Draining jobs..."; }
+    if (d.shutting_down) {{ const b = document.getElementById("shutdownBtn"); b.disabled = true; b.textContent = "Draining jobs..."; document.getElementById("pauseBtn").disabled = true; }}
     document.getElementById("pauseBtn").textContent = d.paused ? "Resume Remote Downloads" : "Pause Remote Downloads";
     document.getElementById("uptime").textContent = fmtUptime(d.uptime_sec || 0);
     document.getElementById("qdepth").textContent = String(d.queue_depth || 0);
