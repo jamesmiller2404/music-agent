@@ -46,11 +46,6 @@ export async function updateUserPassword(db: D1Database, userId: string, passwor
     .bind(passwordHash, userId).run();
 }
 
-export async function updateUserStatus(db: D1Database, userId: string, active: boolean): Promise<void> {
-  await db.prepare("UPDATE users SET is_active = ?, auth_version = auth_version + 1 WHERE id = ?")
-    .bind(active ? 1 : 0, userId).run();
-}
-
 export async function listUsers(db: D1Database): Promise<Array<{ id: string; username: string; display_name: string; role: "admin" | "user"; is_active: boolean; created_at: string }>> {
   const result = await db.prepare("SELECT id, username, display_name, role, is_active, created_at FROM users ORDER BY username_normalized").all<{
     id: string; username: string; display_name: string; role: "admin" | "user"; is_active: number; created_at: string;
