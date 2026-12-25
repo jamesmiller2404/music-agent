@@ -5,6 +5,7 @@ import DiscographyView from "./components/DiscographyView";
 import DownloadsDrawer from "./components/DownloadsDrawer";
 import HistoryDrawer from "./components/HistoryDrawer";
 import LoginScreen from "./components/LoginScreen";
+import AdminUsersPanel from "./components/AdminUsersPanel";
 import TrackSearchView from "./components/TrackSearchView";
 import type { DiscographyAlbum, JobStateResponse, MeResponse } from "./types";
 import {
@@ -21,6 +22,9 @@ export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
   const [authRequired, setAuthRequired] = useState(true);
   const [authMisconfigured, setAuthMisconfigured] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [userRole, setUserRole] = useState<"admin" | "user" | null>(null);
+  const [adminPanelOpen, setAdminPanelOpen] = useState(false);
   const [userName, setUserName] = useState<string | null>(null);
 
   const [tab, setTab] = useState<ActiveTab>("album");
@@ -80,22 +84,16 @@ export default function App() {
 
   // Check authentication status once on load (never touches runner or Gemini until signed in)
   useEffect(() => {
-    fetch("/api/auth/status")
-      .then(async (r) => {
-        const data = (await r.json().catch(() => ({}))) as {
-          authenticated?: boolean;
-          auth_required?: boolean;
-          user_name?: string | null;
-          misconfigured?: boolean;
-        };
-        setAuthenticated(Boolean(data.authenticated));
-        setAuthRequired(data.auth_required !== false);
+    fetchAuthStatus()
+      .then((data) => {
+        setAuthenticated(data.authenticated);
+        setAuthRequired(data.auth_required);
         setAuthMisconfigured(Boolean(data.misconfigured));
-        setUserName(data.user_name || null);
+        setSetupRequired(Boolean(data.setup_required));
+        setUserName(data.user_name);
+        setUserRole(data.role || null);
       })
-      .catch(() => {
-        setAuthenticated(false);
-      })
+      .catch(() => setAuthenticated(false))
       .finally(() => setAuthChecked(true));
   }, []);
 
@@ -132,6 +130,8 @@ export default function App() {
     await logoutSession().catch(() => {});
     setAuthenticated(false);
     setUserName(null);
+    setUserRole(null);
+    setAdminPanelOpen(false);
     setMe(null);
     setDrawerOpen(false);
     // Re-check auth status cleanly
@@ -140,6 +140,8 @@ export default function App() {
         setAuthenticated(s.authenticated);
         setAuthRequired(s.auth_required);
         setUserName(s.user_name);
+        setUserRole(s.role || null);
+        setSetupRequired(Boolean(s.setup_required));
       })
       .catch(() => {});
   }
@@ -159,8 +161,11 @@ export default function App() {
     return (
       <LoginScreen
         misconfigured={authMisconfigured}
-        onSuccess={(name) => {
+        setupRequired={setupRequired}
+        onSuccess={(name, role) => {
           setUserName(name);
+          setUserRole(role);
+          setSetupRequired(false);
           setAuthenticated(true);
         }}
       />
@@ -257,6 +262,7 @@ export default function App() {
               </span>
             )}
           </button>
+          {userRole === "admin" && <button className="btn secondary small" type="button" onClick={() => setAdminPanelOpen((v) => !v)}>Accounts</button>}
           <span className="user-pill">{displayName}</span>
           <button className="btn secondary small" type="button" onClick={() => setDrawerOpen(true)}>
             History &amp; Settings
@@ -268,6 +274,8 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {adminPanelOpen && userRole === "admin" && <AdminUsersPanel onClose={() => setAdminPanelOpen(false)} />}
 
       {me && failingChecks.length > 0 && (
         <div className={`banner ${errorChecks.length > 0 ? "error" : "warn"} health-banner`}>
