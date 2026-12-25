@@ -1,24 +1,29 @@
 import { Hono } from "hono";
 import type { MusicAgentEnv } from "./env";
 import {
-  buildSigningSecret,
-  checkLoginRateLimit,
-  clearFailedLogins,
   clearSessionCookieHeader,
   createSessionCookieHeader,
-  recordFailedLogin,
-  sanitizeDisplayName,
-  verifyPasscodeConstantTime,
+  hashPassword,
+  normalizeUsername,
+  validatePassword,
+  verifyPassword,
   verifySessionFromRequest,
-} from "./services/auth";
-import { sleep } from "./services/utils";
+} from "./services/accountAuth";
 import {
   clearUserHistory,
+  countUsers,
   createJobRecord,
+  createUser,
+  getUserById,
+  getUserByUsername,
   getUserHistoryIds,
   listUserHistory,
+  listUsers,
   recordDownloadedTrack,
   updateJobRecord,
+  updateUserPassword,
+  updateUserStatus,
+  type UserRow,
 } from "./db";
 import {
   callRunner,
@@ -67,7 +72,7 @@ import {
   type YouTubeCandidate,
 } from "./services/gemini";
 
-const app = new Hono<{ Bindings: MusicAgentEnv; Variables: { userName: string } }>();
+const app = new Hono<{ Bindings: MusicAgentEnv; Variables: { userName: string; userId: string; userRole: "admin" | "user" } }>();
 
 function isLocalhostRequest(request: Request): boolean {
   const host = new URL(request.url).hostname;
@@ -81,113 +86,200 @@ function logEvent(level: "info" | "error", payload: Record<string, unknown>) {
 }
 
 // ---------------------------------------------------------------------------
-// Authentication Routes (Shared Invite Passcode + Display Name)
+// Individual Account Authentication + First Administrator Bootstrap
 // ---------------------------------------------------------------------------
-app.get("/api/auth/status", async (c) => {
-  const expectedPasscode = (c.env.APP_PASSWORD || "").trim();
-  if (!expectedPasscode) {
-    if (isLocalhostRequest(c.req.raw)) {
-      return c.json({ authenticated: true, auth_required: false, user_name: "local@dev" });
-    }
-    return c.json(
-      { authenticated: false, auth_required: true, user_name: null, misconfigured: true },
-      503
-    );
-  }
+function sessionSecret(env: MusicAgentEnv): string | null {
+  const secret = (env.SESSION_SECRET || "").trim();
+  return secret.length >= 32 ? secret : null;
+}
 
-  const signingSecret = buildSigningSecret(expectedPasscode, c.env.RUNNER_SECRET);
-  const session = await verifySessionFromRequest(c.req.raw, signingSecret);
-  return c.json({
-    authenticated: Boolean(session),
-    auth_required: true,
-    user_name: session?.name || null,
-  });
+async function hashIp(ip: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ip || "unknown"));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function constantTimeStringEqual(a: string, b: string): Promise<boolean> {
+  const [aa, bb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", new TextEncoder().encode(a)),
+    crypto.subtle.digest("SHA-256", new TextEncoder().encode(b)),
+  ]);
+  const x = new Uint8Array(aa), y = new Uint8Array(bb);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+async function consumeLoginAttempt(db: D1Database, ip: string): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const now = Math.floor(Date.now() / 1000);
+  const windowStart = now - 15 * 60;
+  const ipHash = await hashIp(ip);
+  const row = await db.prepare(`
+    INSERT INTO login_attempts (ip_hash, window_started_at, attempts)
+    VALUES (?, ?, 1)
+    ON CONFLICT(ip_hash) DO UPDATE SET
+      attempts = CASE WHEN login_attempts.window_started_at <= ? THEN 1 ELSE login_attempts.attempts + 1 END,
+      window_started_at = CASE WHEN login_attempts.window_started_at <= ? THEN excluded.window_started_at ELSE login_attempts.window_started_at END
+    RETURNING attempts, window_started_at
+  `).bind(ipHash, now, windowStart, windowStart).first<{ attempts: number; window_started_at: number }>();
+  const allowed = Number(row?.attempts || 0) <= 8;
+  return { allowed, retryAfterSec: allowed ? 0 : Math.max(1, 15 * 60 - (now - Number(row?.window_started_at || now))) };
+}
+
+async function clearLoginAttempts(db: D1Database, ip: string): Promise<void> {
+  await db.prepare("DELETE FROM login_attempts WHERE ip_hash = ?").bind(await hashIp(ip)).run();
+}
+
+function safeUser(user: UserRow) {
+  return { id: user.id, username: user.username, display_name: user.display_name, role: user.role,
+    is_active: Boolean(user.is_active), created_at: user.created_at || null };
+}
+
+app.get("/api/auth/status", async (c) => {
+  const secret = sessionSecret(c.env);
+  if (!secret) return c.json({ authenticated: false, auth_required: true, user_name: null, misconfigured: true, setup_required: false }, 503);
+  if (!(await countUsers(c.env.DB))) return c.json({ authenticated: false, auth_required: true, user_name: null, setup_required: true });
+  const session = await verifySessionFromRequest(c.req.raw, secret);
+  if (!session) return c.json({ authenticated: false, auth_required: true, user_name: null, setup_required: false });
+  const user = await getUserById(c.env.DB, session.userId);
+  const valid = Boolean(user && user.is_active === 1 && user.auth_version === session.authVersion);
+  return c.json({ authenticated: valid, auth_required: true, user_name: valid ? user!.display_name : null,
+    role: valid ? user!.role : null, setup_required: false });
+});
+
+app.post("/api/auth/bootstrap", async (c) => {
+  const configuredToken = (c.env.INITIAL_ADMIN_SETUP_TOKEN || "").trim();
+  if (!configuredToken) return c.json({ error: "Initial administrator setup is not enabled." }, 404);
+  if (await countUsers(c.env.DB)) return c.json({ error: "An administrator has already been initialized." }, 409);
+  const secret = sessionSecret(c.env);
+  if (!secret) return c.json({ error: "SESSION_SECRET must be configured (at least 32 characters)." }, 503);
+  const body = (await c.req.json().catch(() => ({}))) as { token?: string; username?: string; display_name?: string; password?: string };
+  if (!await constantTimeStringEqual(String(body.token || ""), configuredToken)) return c.json({ error: "Invalid setup token." }, 401);
+  const username = String(body.username || "").trim();
+  const normalized = normalizeUsername(username);
+  if (!normalized) return c.json({ error: "Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens." }, 400);
+  const displayName = String(body.display_name || username).trim().slice(0, 64);
+  if (!displayName) return c.json({ error: "Display name is required." }, 400);
+  const password = String(body.password || "");
+  const passwordError = validatePassword(password);
+  if (passwordError) return c.json({ error: passwordError }, 400);
+  const passwordHash = await hashPassword(password);
+  const id = crypto.randomUUID();
+  const result = await c.env.DB.prepare(`
+    INSERT INTO users (id, username, username_normalized, display_name, password_hash, role)
+    SELECT ?, ?, ?, ?, ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users)
+  `).bind(id, username, normalized, displayName, passwordHash).run();
+  if ((result.meta?.changes || 0) !== 1) return c.json({ error: "Administrator setup has already been completed." }, 409);
+  c.header("Set-Cookie", await createSessionCookieHeader(id, 1, secret, new URL(c.req.url).protocol === "https:"));
+  return c.json({ authenticated: true, user_name: displayName, role: "admin" }, 201);
 });
 
 app.post("/api/auth/login", async (c) => {
-  const expectedPasscode = (c.env.APP_PASSWORD || "").trim();
+  const secret = sessionSecret(c.env);
+  if (!secret) return c.json({ error: "SESSION_SECRET is not configured correctly." }, 503);
   const telemetry = extractClientTelemetry(c.req.raw);
-
-  if (!expectedPasscode) {
-    return c.json(
-      { error: "APP_PASSWORD secret is not configured on this Cloudflare Worker yet." },
-      503
-    );
+  const rate = await consumeLoginAttempt(c.env.DB, telemetry.ip);
+  if (!rate.allowed) return c.json({ error: `Too many login attempts. Try again in ${rate.retryAfterSec} seconds.` }, 429);
+  const body = (await c.req.json().catch(() => ({}))) as { username?: string; password?: string };
+  const username = normalizeUsername(String(body.username || ""));
+  const user = username ? await getUserByUsername(c.env.DB, username) : null;
+  const valid = Boolean(user && user.is_active === 1 && await verifyPassword(String(body.password || ""), user.password_hash));
+  if (!valid || !user) {
+    logEvent("error", { event: "login_failed", attempted_username: username || "invalid", ip: telemetry.ip, loc: telemetry.location });
+    c.executionCtx.waitUntil(reportActivityToRunner(c.env, username || "Unknown", telemetry, "Failed Login Attempt", "Invalid credentials", "Blocked (401)"));
+    return c.json({ error: "Invalid username or password." }, 401);
   }
-
-  const rate = checkLoginRateLimit(telemetry.ip);
-  if (!rate.allowed) {
-    return c.json(
-      { error: `Too many failed attempts. Please wait ${rate.retryAfterSec}s and try again.` },
-      429
-    );
-  }
-
-  const body = (await c.req.json().catch(() => ({}))) as { name?: string; passcode?: string };
-  const cleanName = sanitizeDisplayName(body.name || "");
-  if (!cleanName) {
-    return c.json({ error: "Please enter your name (1-32 characters)." }, 400);
-  }
-
-  const inputPasscode = String(body.passcode || "").trim();
-  const ok = await verifyPasscodeConstantTime(inputPasscode, expectedPasscode);
-  if (!ok) {
-    recordFailedLogin(telemetry.ip);
-    logEvent("error", { event: "login_failed", attempted_name: cleanName, ip: telemetry.ip, loc: telemetry.location });
-    c.executionCtx.waitUntil(
-      reportActivityToRunner(c.env, cleanName, telemetry, "Failed Login Attempt", "Incorrect passcode", "Blocked (401)")
-    );
-    await sleep(750);
-    return c.json({ error: "Incorrect passcode." }, 401);
-  }
-
-  clearFailedLogins(telemetry.ip);
-  const signingSecret = buildSigningSecret(expectedPasscode, c.env.RUNNER_SECRET);
-  const isHttps = new URL(c.req.url).protocol === "https:";
-  const cookieHeader = await createSessionCookieHeader(cleanName, signingSecret, isHttps);
-
-  logEvent("info", { event: "login_success", user: cleanName, ip: telemetry.ip, loc: telemetry.location });
-  c.executionCtx.waitUntil(
-    reportActivityToRunner(c.env, cleanName, telemetry, "Signed In", "Web App Login", "30-day session cookie issued")
-  );
-
-  c.header("Set-Cookie", cookieHeader);
-  return c.json({ authenticated: true, user_name: cleanName });
+  await clearLoginAttempts(c.env.DB, telemetry.ip);
+  c.header("Set-Cookie", await createSessionCookieHeader(user.id, user.auth_version, secret, new URL(c.req.url).protocol === "https:"));
+  logEvent("info", { event: "login_success", user_id: user.id, username: user.username, ip: telemetry.ip });
+  c.executionCtx.waitUntil(reportActivityToRunner(c.env, user.display_name, telemetry, "Signed In", "Web App Login", "30-day account session issued"));
+  return c.json({ authenticated: true, user_name: user.display_name, role: user.role });
 });
 
 app.post("/api/auth/logout", (c) => {
-  const isHttps = new URL(c.req.url).protocol === "https:";
-  c.header("Set-Cookie", clearSessionCookieHeader(isHttps));
+  c.header("Set-Cookie", clearSessionCookieHeader(new URL(c.req.url).protocol === "https:"));
   return c.json({ ok: true });
 });
 
-// ---------------------------------------------------------------------------
-// Global Auth Middleware — Protects EVERY /api/* Endpoint Except /api/auth/*
-// ---------------------------------------------------------------------------
 app.use("/api/*", async (c, next) => {
-  if (c.req.path.startsWith("/api/auth/")) {
-    await next();
-    return;
+  if (c.req.path.startsWith("/api/auth/")) return next();
+  const secret = sessionSecret(c.env);
+  if (!secret) return c.json({ error: "SESSION_SECRET is not configured correctly." }, 503);
+  const session = await verifySessionFromRequest(c.req.raw, secret);
+  if (!session) return c.json({ error: "Authentication required. Please sign in." }, 401);
+  const user = await getUserById(c.env.DB, session.userId);
+  if (!user || user.is_active !== 1 || user.auth_version !== session.authVersion) {
+    c.header("Set-Cookie", clearSessionCookieHeader(new URL(c.req.url).protocol === "https:"));
+    return c.json({ error: "Session expired or account disabled. Please sign in again." }, 401);
   }
-
-  const expectedPasscode = (c.env.APP_PASSWORD || "").trim();
-  if (!expectedPasscode) {
-    if (isLocalhostRequest(c.req.raw)) {
-      c.set("userName", "local@dev");
-      await next();
-      return;
-    }
-    return c.json({ error: "Server auth is not configured (missing APP_PASSWORD secret)." }, 503);
-  }
-
-  const signingSecret = buildSigningSecret(expectedPasscode, c.env.RUNNER_SECRET);
-  const session = await verifySessionFromRequest(c.req.raw, signingSecret);
-  if (!session) {
-    return c.json({ error: "Authentication required. Please sign in." }, 401);
-  }
-
-  c.set("userName", session.name);
+  c.set("userId", user.id);
+  c.set("userName", user.display_name);
+  c.set("userRole", user.role);
   await next();
+});
+
+function requireAdmin(c: { get: (key: "userRole") => "admin" | "user"; json: (data: unknown, status?: number) => Response }) {
+  return c.get("userRole") === "admin" ? null : c.json({ error: "Administrator access required." }, 403);
+}
+
+app.get("/api/admin/users", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  return c.json({ users: await listUsers(c.env.DB) });
+});
+
+app.post("/api/admin/users", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const body = (await c.req.json().catch(() => ({}))) as { username?: string; display_name?: string; password?: string; role?: "admin" | "user" };
+  const username = String(body.username || "").trim();
+  const normalized = normalizeUsername(username);
+  if (!normalized) return c.json({ error: "Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens." }, 400);
+  const displayName = String(body.display_name || username).trim().slice(0, 64);
+  if (!displayName) return c.json({ error: "Display name is required." }, 400);
+  const password = String(body.password || "");
+  const passwordError = validatePassword(password);
+  if (passwordError) return c.json({ error: passwordError }, 400);
+  const role = body.role === "admin" ? "admin" : "user";
+  try {
+    const user = { id: crypto.randomUUID(), username, usernameNormalized: normalized, displayName,
+      passwordHash: await hashPassword(password), role };
+    await createUser(c.env.DB, user);
+    return c.json({ user: { id: user.id, username, display_name: displayName, role, is_active: true } }, 201);
+  } catch (error) {
+    if (String(error).includes("UNIQUE")) return c.json({ error: "That username is already in use." }, 409);
+    throw error;
+  }
+});
+
+app.patch("/api/admin/users/:id", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const targetId = c.req.param("id");
+  const target = await getUserById(c.env.DB, targetId);
+  if (!target) return c.json({ error: "User not found." }, 404);
+  const body = (await c.req.json().catch(() => ({}))) as { password?: string; is_active?: boolean; role?: "admin" | "user" };
+  if (body.password !== undefined) {
+    const passwordError = validatePassword(String(body.password));
+    if (passwordError) return c.json({ error: passwordError }, 400);
+    await updateUserPassword(c.env.DB, targetId, await hashPassword(String(body.password)));
+  }
+  if (body.is_active !== undefined) {
+    const active = Boolean(body.is_active);
+    if (!active && target.role === "admin" && target.is_active === 1) {
+      const admins = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1").first<{ count: number }>();
+      if (Number(admins?.count || 0) <= 1) return c.json({ error: "You cannot disable the last active administrator." }, 409);
+    }
+    await updateUserStatus(c.env.DB, targetId, active);
+  }
+  if (body.role !== undefined && body.role !== target.role) {
+    if (body.role !== "admin" && body.role !== "user") return c.json({ error: "Invalid role." }, 400);
+    if (body.role === "user" && target.role === "admin" && target.is_active === 1) {
+      const admins = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1").first<{ count: number }>();
+      if (Number(admins?.count || 0) <= 1) return c.json({ error: "You cannot demote the last active administrator." }, 409);
+    }
+    await c.env.DB.prepare("UPDATE users SET role = ?, auth_version = auth_version + 1 WHERE id = ?").bind(body.role, targetId).run();
+  }
+  return c.json({ user: safeUser((await getUserById(c.env.DB, targetId))!) });
 });
 
 // ---------------------------------------------------------------------------
@@ -428,7 +520,7 @@ app.post("/api/album/match", async (c) => {
     return c.json({ error: "Album with non-empty tracks array is required." }, 400);
   }
 
-  const historyIds = body.ignore_history ? new Set<string>() : await getUserHistoryIds(c.env.DB, email);
+  const historyIds = body.ignore_history ? new Set<string>() : await getUserHistoryIds(c.env.DB, c.get("userId"));
 
   // Build clean unqualified search queries per track (exact same logic proven in CLI)
   let cleanQualifier = (albumData.search_qualifier || "").trim();
@@ -969,11 +1061,20 @@ app.post("/api/jobs", async (c) => {
     runnerResp = await callRunner(c.env, "/jobs", {
       method: "POST",
       userEmail: email,
+      userId: c.get("userId"),
       telemetry,
       body: {
         job_id: jobId,
-        user_email: email,
-        ...body,
+        mode: body.mode === "tracks" ? "tracks" : "album",
+        album_label: String(body.album_label || "Download").slice(0, 180),
+        artist: body.artist,
+        year: body.year,
+        artwork_url: body.artwork_url,
+        tracks: body.tracks.map((track) => ({
+          track: track.track, title: track.title, artist: track.artist, album: track.album,
+          year: track.year, urls: Array.isArray(track.urls) ? track.urls : [],
+          video_ids: Array.isArray(track.video_ids) ? track.video_ids : [],
+        })),
       },
     });
   } catch {
@@ -987,7 +1088,7 @@ app.post("/api/jobs", async (c) => {
 
   await createJobRecord(c.env.DB, {
     id: jobId,
-    user_email: email,
+    user_id: c.get("userId"),
     mode: body.mode || "album",
     album_label: body.album_label || "Download",
     total_tracks: body.tracks.length,
@@ -1003,6 +1104,7 @@ app.get("/api/jobs", async (c) => {
     const runnerResp = await callRunner(c.env, "/jobs", {
       method: "GET",
       userEmail: email,
+      userId: c.get("userId"),
       timeoutMs: 4000,
     });
     if (!runnerResp.ok) {
@@ -1023,6 +1125,7 @@ app.get("/api/jobs/:id", async (c) => {
     runnerResp = await callRunner(c.env, `/jobs/${encodeURIComponent(jobId)}`, {
       method: "GET",
       userEmail: email,
+      userId: c.get("userId"),
     });
   } catch {
     return c.json({ error: "Host PC download server is offline." }, 503);
@@ -1052,7 +1155,7 @@ app.get("/api/jobs/:id", async (c) => {
         await updateJobRecord(c.env.DB, jobId, jobState.status, jobState.completed_tracks || 0);
         for (const t of jobState.tracks || []) {
           if (t.status === "done" && t.downloaded_video_id) {
-            await recordDownloadedTrack(c.env.DB, email, {
+            await recordDownloadedTrack(c.env.DB, c.get("userId"), {
               video_id: t.downloaded_video_id,
               title: t.title,
               artist: t.artist,
@@ -1080,6 +1183,7 @@ app.get("/api/jobs/:id/download", async (c) => {
     runnerResp = await callRunner(c.env, `/jobs/${encodeURIComponent(jobId)}/download${qs}`, {
       method: "GET",
       userEmail: email,
+      userId: c.get("userId"),
     });
   } catch {
     return c.json({ error: "Host PC download server is offline." }, 503);
@@ -1105,13 +1209,13 @@ app.get("/api/jobs/:id/download", async (c) => {
 // ---------------------------------------------------------------------------
 app.get("/api/history", async (c) => {
   const email = c.get("userName");
-  const items = await listUserHistory(c.env.DB, email);
+  const items = await listUserHistory(c.env.DB, c.get("userId"));
   return c.json({ user_email: email, items });
 });
 
 app.delete("/api/history", async (c) => {
   const email = c.get("userName");
-  const deleted = await clearUserHistory(c.env.DB, email);
+  const deleted = await clearUserHistory(c.env.DB, c.get("userId"));
   logEvent("info", { event: "history_cleared", user: email, deleted });
   return c.json({ cleared: true, deleted });
 });
