@@ -1,6 +1,6 @@
--- Independent user identities. Existing history and jobs are disposable and are recreated.
+-- Independent accounts replace the shared passcode and display-name identity.
 CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
+  id TEXT PRIMARY KEY NOT NULL,
   username TEXT NOT NULL,
   username_normalized TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
@@ -10,14 +10,12 @@ CREATE TABLE IF NOT EXISTS users (
   auth_version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS idx_users_active_role ON users (is_active, role);
 
-CREATE TABLE IF NOT EXISTS login_attempts (
-  ip_hash TEXT PRIMARY KEY,
-  window_started_at INTEGER NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0
-);
-
+-- Existing history/jobs contain no data that must be retained.
 DROP TABLE IF EXISTS download_history;
+DROP TABLE IF EXISTS download_jobs;
+
 CREATE TABLE download_history (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   video_id TEXT NOT NULL,
@@ -29,7 +27,6 @@ CREATE TABLE download_history (
 );
 CREATE INDEX idx_history_user_date ON download_history (user_id, downloaded_at DESC);
 
-DROP TABLE IF EXISTS download_jobs;
 CREATE TABLE download_jobs (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
