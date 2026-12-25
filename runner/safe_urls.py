@@ -28,7 +28,7 @@ _REQUEST_TIMEOUT_SECONDS = 15
 def _parsed_https_url(url: str):
     if not isinstance(url, str) or not url or len(url) > 4096:
         raise ValueError("URL is missing or too long.")
-    if any(ord(char) < 32 or char == "\\\\" for char in url):
+    if any(ord(char) < 32 or char == "\\" for char in url):
         raise ValueError("URL contains invalid characters.")
     try:
         parsed = urllib.parse.urlsplit(url)
