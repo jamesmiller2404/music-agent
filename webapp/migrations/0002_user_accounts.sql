@@ -12,6 +12,12 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE INDEX IF NOT EXISTS idx_users_active_role ON users (is_active, role);
 
+CREATE TABLE IF NOT EXISTS login_attempts (
+  ip_hash TEXT PRIMARY KEY,
+  window_started_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0
+);
+
 -- Existing history/jobs contain no data that must be retained.
 DROP TABLE IF EXISTS download_history;
 DROP TABLE IF EXISTS download_jobs;
