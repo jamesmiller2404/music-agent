@@ -1,10 +1,9 @@
 import unittest
 from unittest.mock import Mock, patch
-
-from pydantic import ValidationError
-
-from server import CreateJobReq, create_job
 from fastapi import HTTPException
+from pydantic import ValidationError
+from server import CreateJobReq, create_job
+
 
 class JobRequestValidationTests(unittest.TestCase):
     def valid_payload(self, job_id="550e8400-e29b-41d4-a716-446655440000"):
@@ -132,7 +131,7 @@ class JobRequestValidationTests(unittest.TestCase):
         self.assertEqual(
             result,
             STAGING_DIR / "550e8400-e29b-41d4-a716-446655440000",
-    )
+        )
 
     def test_job_staging_dir_rejects_unsafe_ids(self):
         from server import _job_staging_dir

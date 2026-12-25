@@ -605,6 +605,7 @@ def _job_staging_dir(job_id: str) -> Path:
         raise ValueError("Invalid job identifier.")
     return STAGING_DIR / job_id
 
+
 def _process_job(job_id: str) -> None:
     with jobs_lock:
         job = jobs_store.get(job_id)
