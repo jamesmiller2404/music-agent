@@ -1125,6 +1125,7 @@ app.get("/api/jobs", async (c) => {
 
 app.get("/api/jobs/:id", async (c) => {
   const email = c.get("userName");
+  const userId = c.get("userId");
   const jobId = c.req.param("id");
 
   let runnerResp: Response;
@@ -1159,10 +1160,10 @@ app.get("/api/jobs/:id", async (c) => {
   c.executionCtx.waitUntil(
     (async () => {
       try {
-        await updateJobRecord(c.env.DB, jobId, jobState.status, jobState.completed_tracks || 0);
+        await updateJobRecord(c.env.DB, jobId, userId, jobState.status, jobState.completed_tracks || 0);
         for (const t of jobState.tracks || []) {
           if (t.status === "done" && t.downloaded_video_id) {
-            await recordDownloadedTrack(c.env.DB, c.get("userId"), {
+            await recordDownloadedTrack(c.env.DB, userId, {
               video_id: t.downloaded_video_id,
               title: t.title,
               artist: t.artist,
