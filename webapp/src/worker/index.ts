@@ -22,7 +22,6 @@ import {
   recordDownloadedTrack,
   updateJobRecord,
   updateUserPassword,
-  updateUserStatus,
   type UserRow,
 } from "./db";
 import {
