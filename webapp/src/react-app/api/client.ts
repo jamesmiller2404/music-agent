@@ -42,17 +42,36 @@ export interface AuthStatusResponse {
   auth_required: boolean;
   user_name: string | null;
   misconfigured?: boolean;
+  setup_required?: boolean;
+  role?: "admin" | "user" | null;
 }
 
 export function fetchAuthStatus(): Promise<AuthStatusResponse> {
   return apiJson<AuthStatusResponse>("/api/auth/status");
 }
 
-export function loginWithPasscode(name: string, passcode: string): Promise<{ authenticated: boolean; user_name: string }> {
-  return apiJson("/api/auth/login", {
-    method: "POST",
-    body: JSON.stringify({ name, passcode }),
-  });
+export function loginWithPassword(username: string, password: string): Promise<{ authenticated: boolean; user_name: string; role: "admin" | "user" }> {
+  return apiJson("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+}
+
+export function bootstrapAdmin(payload: { token: string; username: string; display_name: string; password: string }): Promise<{ authenticated: boolean; user_name: string; role: "admin" }> {
+  return apiJson("/api/auth/bootstrap", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export interface AdminUser {
+  id: string; username: string; display_name: string; role: "admin" | "user"; is_active: boolean; created_at?: string | null;
+}
+
+export function fetchAdminUsers(): Promise<{ users: AdminUser[] }> {
+  return apiJson("/api/admin/users");
+}
+
+export function createAdminUser(payload: { username: string; display_name: string; password: string; role: "admin" | "user" }): Promise<{ user: AdminUser }> {
+  return apiJson("/api/admin/users", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function updateAdminUser(id: string, payload: { password?: string; is_active?: boolean; role?: "admin" | "user" }): Promise<{ user: AdminUser }> {
+  return apiJson(`/api/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) });
 }
 
 export function logoutSession(): Promise<{ ok: boolean }> {
