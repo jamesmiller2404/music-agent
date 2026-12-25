@@ -51,7 +51,7 @@ npm run dev
 
 **Data note:** migration `0002_user_accounts.sql` drops and recreates the existing `download_history` and `download_jobs` tables. Existing records in those two tables will be lost. This is intentional for the account-identity change; the current data was confirmed to be disposable.
 
-Open `http://localhost:5173`. The first-run screen asks for the setup token, username, display name, and password. Create the first administrator account. Passwords must be at least 12 characters.
+Open `http://localhost:5173`. The first-run screen asks for the setup token, username, display name, and password. Create the first administrator account. Passwords must be at least 12 characters. The Worker uses native PBKDF2-SHA256 with 100,000 iterations to stay within Cloudflare Workers' WebCrypto limit and free-plan constraints. This is a deliberate compatibility compromise below OWASP's current recommended work factor.
 
 After the administrator is created, remove `INITIAL_ADMIN_SETUP_TOKEN` from `.dev.vars` and restart the local Worker. The bootstrap endpoint will also refuse to create another first administrator once any account exists.
 
