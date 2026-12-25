@@ -38,6 +38,8 @@ Edit `webapp/.dev.vars` and remove any leftover `APP_PASSWORD` line from an earl
 - `RUNNER_SECRET`: exactly the same value as the root `.env`.
 - `SESSION_SECRET`: a separate, randomly generated secret with at least 32 characters. Do not reuse `RUNNER_SECRET`.
 - `INITIAL_ADMIN_SETUP_TOKEN`: another separate, one-time setup token.
+
+Generate two different values in PowerShell or a terminal with `python -c "import secrets; print(secrets.token_urlsafe(48))"`; use one for each setting.
 - `LOCAL_RUNNER_URL`: leave as `http://127.0.0.1:8787` for local development.
 
 Apply the local D1 migrations and start the app:
