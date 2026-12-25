@@ -87,7 +87,7 @@ export async function createJobRecord(db: D1Database, job: {
     .bind(job.id, job.user_id, job.mode, job.album_label, job.total_tracks).run();
 }
 
-export async function updateJobRecord(db: D1Database, jobId: string, status: string, completedTracks: number): Promise<void> {
-  await db.prepare("UPDATE download_jobs SET status = ?, completed_tracks = ?, updated_at = datetime('now') WHERE id = ?")
-    .bind(status, completedTracks, jobId).run();
+export async function updateJobRecord(db: D1Database, jobId: string, userId: string, status: string, completedTracks: number): Promise<void> {
+  await db.prepare("UPDATE download_jobs SET status = ?, completed_tracks = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+    .bind(status, completedTracks, jobId, userId).run();
 }
