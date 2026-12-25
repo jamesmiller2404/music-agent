@@ -23,8 +23,8 @@ from typing import Any, Optional
 import uvicorn
 import yt_dlp
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from indicator import ActivityIndicator, GeminiUsageTracker
@@ -590,11 +590,99 @@ jobs_lock = threading.Lock()
 jobs_store: dict[str, dict[str, Any]] = {}
 job_queue: queue.Queue[str] = queue.Queue()
 stop_event = threading.Event()
+shutdown_requested = threading.Event()
+uvicorn_server: Optional[uvicorn.Server] = None
+cloudflared_process: Optional[subprocess.Popen] = None
+tunnel_status = "Not started"
+
+
+def _find_cloudflared_executable() -> Optional[str]:
+    candidates = [
+        shutil.which("cloudflared"),
+        r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
+        r"C:\Program Files\cloudflared\cloudflared.exe",
+        str(Path.home() / "cloudflared" / "cloudflared.exe"),
+    ]
+    return next((path for path in candidates if path and os.path.isfile(path)), None)
+
+
+def _start_managed_tunnel() -> None:
+    """Start and retain ownership of this runner's tunnel process only."""
+    global cloudflared_process, tunnel_status
+    token = (os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
+    if not token:
+        tunnel_status = "Local-only mode (no tunnel token configured)"
+        return
+    if _is_cloudflared_running():
+        tunnel_status = "Not started: an existing cloudflared process was detected and is not managed by this runner"
+        print("⚠️ " + tunnel_status + ". Existing tunnel processes will not be stopped automatically.")
+        return
+    executable = _find_cloudflared_executable()
+    if not executable:
+        tunnel_status = "Not started: cloudflared.exe was not found"
+        print("⚠️ " + tunnel_status)
+        return
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        cloudflared_process = subprocess.Popen(
+            [executable, "tunnel", "run", "--token", token],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        time.sleep(1.0)
+        if cloudflared_process.poll() is not None:
+            tunnel_status = f"Failed to start (exit code {cloudflared_process.returncode})"
+            cloudflared_process = None
+        else:
+            tunnel_status = f"Managed tunnel running (PID {cloudflared_process.pid})"
+            print("✅ Cloudflare Tunnel started under runner ownership.")
+    except Exception as exc:
+        cloudflared_process = None
+        tunnel_status = f"Failed to start: {type(exc).__name__}"
+        print(f"⚠️ Cloudflare Tunnel could not be started: {exc}")
+
+
+def _stop_managed_tunnel() -> None:
+    """Stop only the exact cloudflared process handle created by this runner."""
+    global cloudflared_process, tunnel_status
+    process = cloudflared_process
+    cloudflared_process = None
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        tunnel_status = "Managed tunnel stopped"
+        print("🛑 This runner's Cloudflare Tunnel process has stopped.")
+    except Exception as exc:
+        tunnel_status = f"Tunnel stop error: {type(exc).__name__}"
+        print(f"⚠️ Could not stop the managed Cloudflare Tunnel cleanly: {exc}")
+
+
+def _finish_shutdown_when_queue_empty() -> None:
+    job_queue.join()
+    stop_event.set()
+    if uvicorn_server is not None:
+        uvicorn_server.should_exit = True
+
+
+def _begin_shutdown() -> None:
+    if shutdown_requested.is_set():
+        return
+    shutdown_requested.set()
+    print("🛑 Shutdown requested. New requests are blocked; accepted jobs will finish before exit.")
+    threading.Thread(target=_finish_shutdown_when_queue_empty, daemon=True).start()
 
 
 def _request_shutdown():
-    stop_event.set()
-    os._exit(0)
+    _begin_shutdown()
 
 
 indicator = ActivityIndicator(monitor_url=MONITOR_URL, on_quit=_request_shutdown)
@@ -863,18 +951,8 @@ async def lifespan(_app: FastAPI):
         )
     print("✅ RUNNER_SECRET loaded from .env.")
 
-    tunnel_token = (os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
-    if tunnel_token:
-        if _is_cloudflared_running():
-            print("✅ Cloudflare Tunnel (cloudflared) is running.")
-        else:
-            print(
-                "⚠️ WARNING: CLOUDFLARE_TUNNEL_TOKEN is set in .env, but cloudflared is NOT running!\n"
-                "   Local dev (http://localhost:5173) works, but remote *.workers.dev users cannot reach this PC.\n"
-                "   Use runner\\start-runner.bat instead of 'python server.py' to start both together."
-            )
-    else:
-        print("ℹ️  CLOUDFLARE_TUNNEL_TOKEN not set — running in local-only mode.")
+    _start_managed_tunnel()
+    print(f"🌐 Tunnel status: {tunnel_status}")
 
     print(f"📊 Live Host Monitor URL: {MONITOR_URL}")
     indicator.start_tray()
@@ -882,11 +960,19 @@ async def lifespan(_app: FastAPI):
     threading.Thread(target=_cleanup_loop, daemon=True).start()
     yield
     stop_event.set()
+    _stop_managed_tunnel()
     indicator.stop_tray()
 
 
 app = FastAPI(title="Music Agent Local Windows Runner", lifespan=lifespan)
 gemini_usage = GeminiUsageTracker(Path(__file__).resolve().parent / ".gemini_usage.json")
+
+
+@app.middleware("http")
+async def reject_requests_while_shutting_down(request: Request, call_next):
+    if shutdown_requested.is_set() and request.url.path not in {"/monitor/state", "/monitor/shutdown"}:
+        return JSONResponse(status_code=503, content={"detail": "Runner is shutting down. Please try again later."})
+    return await call_next(request)
 
 
 def verify_secret(x_runner_secret: Optional[str] = Header(default=None)):
@@ -1379,7 +1465,15 @@ def monitor_state():
         "port": RUNNER_PORT,
         "jobs": active_jobs,
         "gemini_usage": gemini_usage.get_snapshot(),
+        "shutting_down": shutdown_requested.is_set(),
+        "tunnel_status": tunnel_status,
     }
+
+
+@app.post("/monitor/shutdown", dependencies=[Depends(verify_monitor_token)])
+def monitor_shutdown():
+    _begin_shutdown()
+    return {"shutting_down": True, "message": "Accepted jobs are draining. The runner and its managed tunnel will stop when they finish."}
 
 
 @app.post("/monitor/toggle-pause", dependencies=[Depends(verify_monitor_token)])
@@ -1422,6 +1516,8 @@ def monitor_dashboard():
   .btn {{ padding:8px 14px; border-radius:9px; border:1px solid var(--border); background:var(--card2); color:var(--text); font-weight:600; cursor:pointer; }}
   .btn:hover {{ border-color:var(--accent); }}
   .btn.primary {{ background:var(--accent); border-color:var(--accent); }}
+  .btn.danger {{ background:#7f1d1d; border-color:#991b1b; }}
+  .btn:disabled {{ opacity:.55; cursor:not-allowed; }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; margin-bottom:16px; }}
   .stat {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }}
   .stat-label {{ font-size:.78rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }}
@@ -1462,6 +1558,7 @@ def monitor_dashboard():
       <span id="statusPill" class="pill"><span id="statusDot" class="dot idle"></span><span id="statusText">IDLE</span></span>
       <button id="pauseBtn" class="btn primary" onclick="togglePause()">Pause Remote Downloads</button>
       <button class="btn" onclick="clearLog()">Clear Activity Log</button>
+      <button id="shutdownBtn" class="btn danger" onclick="if(confirm('Shut down Music Agent? New requests will be blocked; accepted jobs will finish first, then the runner and its managed tunnel will stop.')){this.disabled=true;this.textContent='Draining jobs...';fetch('/monitor/shutdown?token='+encodeURIComponent(TOKEN),{method:'POST'}).catch(()=>{this.disabled=false;this.textContent='Shut Down Runner';alert('Shutdown request failed.')})}">Shut Down Runner</button>
     </div>
   </div>
 
@@ -1551,7 +1648,8 @@ async function refresh() {{
     const isActive = Boolean(d.active_user);
     const state = isActive ? "active" : (d.paused ? "paused" : "idle");
     document.getElementById("statusDot").className = "dot " + state;
-    document.getElementById("statusText").textContent = isActive ? "ACTIVE" : (d.paused ? "PAUSED" : "ONLINE / IDLE");
+    document.getElementById("statusText").textContent = d.shutting_down ? "SHUTTING DOWN" : (isActive ? "ACTIVE" : (d.paused ? "PAUSED" : "ONLINE / IDLE"));
+    if (d.shutting_down) { const b = document.getElementById("shutdownBtn"); b.disabled = true; b.textContent = "Draining jobs..."; }
     document.getElementById("pauseBtn").textContent = d.paused ? "Resume Remote Downloads" : "Pause Remote Downloads";
     document.getElementById("uptime").textContent = fmtUptime(d.uptime_sec || 0);
     document.getElementById("qdepth").textContent = String(d.queue_depth || 0);
@@ -1659,4 +1757,7 @@ setInterval(refresh, 2000);
 
 if __name__ == "__main__":
     print(f"🚀 Starting Music Agent Local Runner on http://127.0.0.1:{RUNNER_PORT}")
-    uvicorn.run(app, host="127.0.0.1", port=RUNNER_PORT, log_level="warning")
+    uvicorn_server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=RUNNER_PORT, log_level="warning")
+    )
+    uvicorn_server.run()

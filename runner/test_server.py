@@ -154,5 +154,31 @@ class JobRequestValidationTests(unittest.TestCase):
                     _job_staging_dir(job_id)
 
 
+
+class ManagedTunnelShutdownTests(unittest.TestCase):
+    def test_stops_only_the_owned_process_handle(self):
+        from server import _stop_managed_tunnel
+
+        owned = Mock()
+        owned.poll.return_value = None
+        with patch("server.cloudflared_process", owned):
+            _stop_managed_tunnel()
+
+        owned.terminate.assert_called_once_with()
+        owned.wait.assert_called_once_with(timeout=10)
+        owned.kill.assert_not_called()
+
+    def test_does_not_signal_an_already_exited_owned_process(self):
+        from server import _stop_managed_tunnel
+
+        owned = Mock()
+        owned.poll.return_value = 0
+        with patch("server.cloudflared_process", owned):
+            _stop_managed_tunnel()
+
+        owned.terminate.assert_not_called()
+        owned.kill.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
