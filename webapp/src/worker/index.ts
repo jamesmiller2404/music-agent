@@ -235,8 +235,7 @@ app.get("/api/admin/users", async (c) => {
 });
 
 app.post("/api/admin/users", async (c) => {
-  const denied = requireAdmin(c);
-  if (denied) return denied;
+  if (c.get("userRole") !== "admin") return c.json({ error: "Administrator access required." }, 403);
   const body = (await c.req.json().catch(() => ({}))) as { username?: string; display_name?: string; password?: string; role?: "admin" | "user" };
   const username = String(body.username || "").trim();
   const normalized = normalizeUsername(username);
@@ -259,8 +258,7 @@ app.post("/api/admin/users", async (c) => {
 });
 
 app.patch("/api/admin/users/:id", async (c) => {
-  const denied = requireAdmin(c);
-  if (denied) return denied;
+  if (c.get("userRole") !== "admin") return c.json({ error: "Administrator access required." }, 403);
   const targetId = c.req.param("id");
   const target = await getUserById(c.env.DB, targetId);
   if (!target) return c.json({ error: "User not found." }, 404);
