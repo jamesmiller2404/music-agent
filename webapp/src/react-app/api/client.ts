@@ -199,3 +199,47 @@ export function formatUploadDate(isoDate: string | null | undefined): string {
   if (monthIdx < 0 || monthIdx > 11) return isoDate;
   return `${months[monthIdx]} ${day}, ${year}`;
 }
+
+// Runner encodes audio to 192 kbps MP3 (24,000 bytes/sec).
+const MP3_BYTES_PER_SEC = 24_000;
+
+export function estimateMp3SizeMb(durationSeconds: number | null | undefined): number | null {
+  if (
+    durationSeconds === null ||
+    durationSeconds === undefined ||
+    Number.isNaN(durationSeconds) ||
+    durationSeconds <= 0
+  ) {
+    return null;
+  }
+  return (durationSeconds * MP3_BYTES_PER_SEC) / (1024 * 1024);
+}
+
+export function formatEstimatedMb(sizeMb: number | null | undefined): string {
+  if (sizeMb === null || sizeMb === undefined || Number.isNaN(sizeMb) || sizeMb <= 0) return "";
+  return `~${Math.max(0.1, sizeMb).toFixed(1)} MB`;
+}
+
+export function sumEstimatedMp3SizeMb(durations: Array<number | null | undefined>): {
+  totalMb: number;
+  knownCount: number;
+  totalCount: number;
+} {
+  let totalMb = 0;
+  let knownCount = 0;
+  for (const d of durations) {
+    const est = estimateMp3SizeMb(d);
+    if (est !== null) {
+      totalMb += est;
+      knownCount += 1;
+    }
+  }
+  return { totalMb, knownCount, totalCount: durations.length };
+}
+
+const LIVE_TRACK_TITLE_RE =
+  /(?:[\[(]\s*live(?:\b|[\])\-/:,])|(?:[-–—|/:])\s*live(?:\b|$)|\blive\s+(?:at|in|from|on|@|version|performance|sessions?|concert|tour|recording|lounge|(?:19|20)\d{2}|'\d{2})\b|\blive\s*$|\b(?:unplugged|in\s+concert|mtv\s+unplugged)\b)/i;
+
+export function isLiveTrackTitle(title: string | null | undefined): boolean {
+  return LIVE_TRACK_TITLE_RE.test(title || "");
+}

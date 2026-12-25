@@ -47,7 +47,7 @@ export default function DownloadsDrawer({
       onMarkJobSaved(job.job_id);
       setFolderStatusByJob((prev) => ({
         ...prev,
-        [job.job_id]: `✅ Saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} into folder "${res.folderName}"`,
+        [job.job_id]: `Saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} into folder "${res.folderName}"`,
       }));
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -59,7 +59,7 @@ export default function DownloadsDrawer({
       } else {
         setFolderStatusByJob((prev) => ({
           ...prev,
-          [job.job_id]: `⚠️ ${err instanceof Error ? err.message : String(err)}`,
+          [job.job_id]: `${err instanceof Error ? err.message : String(err)}`,
         }));
       }
     } finally {
@@ -79,10 +79,10 @@ export default function DownloadsDrawer({
           </div>
           <div style={{ display: "flex", gap: 6 }}>
             <button className="btn secondary small" type="button" onClick={onRefreshJobs}>
-              ↻
+              Refresh
             </button>
             <button className="btn secondary small" type="button" onClick={onClose}>
-              ✕
+              Close
             </button>
           </div>
         </div>
@@ -148,7 +148,7 @@ export default function DownloadsDrawer({
                         : job.status === "failed"
                           ? "Failed"
                           : isSaved
-                            ? "✓ Saved"
+                            ? "Saved"
                             : "Not saved yet"}
                     </span>
                   </div>
@@ -170,7 +170,7 @@ export default function DownloadsDrawer({
                         download={primary.filename}
                         onClick={() => onMarkJobSaved(job.job_id)}
                       >
-                        ⬇ {primary.isSingleMp3 ? "Download MP3" : "Download Album (.zip)"}
+                        {primary.isSingleMp3 ? "Download MP3" : "Download Album (.zip)"}
                       </a>
 
                       {canPickFolder && doneTracks.length > 0 && (
@@ -181,7 +181,7 @@ export default function DownloadsDrawer({
                           onClick={() => handleSaveFolder(job)}
                           title="Choose a folder on your PC — automatically creates an album subfolder and saves all MP3s inside"
                         >
-                          {isSavingFolder ? "Saving..." : "📁 Save to Folder"}
+                          {isSavingFolder ? "Saving..." : "Save to Folder"}
                         </button>
                       )}
 
@@ -219,7 +219,7 @@ export default function DownloadsDrawer({
                               if (doneTracks.length === 1) onMarkJobSaved(job.job_id);
                             }}
                           >
-                            ⬇ MP3
+                            MP3
                           </a>
                         </div>
                       ))}

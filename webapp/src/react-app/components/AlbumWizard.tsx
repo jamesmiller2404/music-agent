@@ -1,13 +1,17 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   createDownloadJob,
+  estimateMp3SizeMb,
   fetchAlbumEditions,
   fetchAlbumTracklist,
   fetchJobState,
   formatDuration,
+  formatEstimatedMb,
   formatViews,
   getJobDownloadUrl,
+  isLiveTrackTitle,
   matchAlbumTracks,
+  sumEstimatedMp3SizeMb,
 } from "../api/client";
 import type {
   AlbumMatchResponse,
@@ -64,11 +68,13 @@ export default function AlbumWizard({
   const [editionsData, setEditionsData] = useState<EditionsResponse | null>(null);
   const [tracklist, setTracklist] = useState<VerifiedTracklist | null>(null);
   const [selectedTracks, setSelectedTracks] = useState<Set<number>>(new Set());
+  const [excludeLiveTracks, setExcludeLiveTracks] = useState(false);
   const [ignoreHistory, setIgnoreHistory] = useState(false);
 
   const [matchResult, setMatchResult] = useState<AlbumMatchResponse | null>(null);
   const [chosenVideoByTrack, setChosenVideoByTrack] = useState<Record<number, string>>({});
   const [skippedTracks, setSkippedTracks] = useState<Set<number>>(new Set());
+  const [excludeLiveMatched, setExcludeLiveMatched] = useState(false);
 
   const [jobId, setJobId] = useState<string | null>(null);
   const [jobState, setJobState] = useState<JobStateResponse | null>(null);
@@ -243,6 +249,7 @@ export default function AlbumWizard({
       const data = await fetchAlbumTracklist(option, controller.signal);
       if (controller.signal.aborted) return;
       setTracklist(data);
+      setExcludeLiveTracks(false);
       setSelectedTracks(new Set(data.tracks.map((t) => t.track)));
       setStep(2);
     } catch (e) {
@@ -290,6 +297,7 @@ export default function AlbumWizard({
       }
       setChosenVideoByTrack(initialChoices);
       setSkippedTracks(initialSkipped);
+      setExcludeLiveMatched(false);
       setStep(3);
     } catch (e) {
       if (controller.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) {
@@ -407,6 +415,44 @@ export default function AlbumWizard({
       ).length
     : 0;
 
+  const step2LiveTrackSet = useMemo(() => {
+    if (!tracklist) return new Set<number>();
+    return new Set(tracklist.tracks.filter((t) => isLiveTrackTitle(t.title)).map((t) => t.track));
+  }, [tracklist]);
+
+  const step2SizeSummary = useMemo(() => {
+    if (!tracklist) return { totalMb: 0, knownCount: 0, totalCount: 0 };
+    return sumEstimatedMp3SizeMb(
+      tracklist.tracks.filter((t) => selectedTracks.has(t.track)).map((t) => t.duration_sec)
+    );
+  }, [tracklist, selectedTracks]);
+
+  const step3LiveTrackSet = useMemo(() => {
+    if (!matchResult) return new Set<number>();
+    const liveSet = new Set<number>();
+    for (const item of matchResult.tracks) {
+      const selectedId = chosenVideoByTrack[item.track] || item.selected_id || "";
+      const currentCand = item.candidates.find((c) => c.id === selectedId);
+      if (isLiveTrackTitle(item.title) || Boolean(currentCand?.is_live)) {
+        liveSet.add(item.track);
+      }
+    }
+    return liveSet;
+  }, [matchResult, chosenVideoByTrack]);
+
+  const step3SizeSummary = useMemo(() => {
+    if (!matchResult) return { totalMb: 0, knownCount: 0, totalCount: 0 };
+    const durations: Array<number | null | undefined> = [];
+    for (const item of matchResult.tracks) {
+      if (item.status !== "matched" || skippedTracks.has(item.track)) continue;
+      const selectedId = chosenVideoByTrack[item.track] || item.selected_id;
+      if (!selectedId) continue;
+      const currentCand = item.candidates.find((c) => c.id === selectedId);
+      durations.push(currentCand?.duration ?? item.duration_sec);
+    }
+    return sumEstimatedMp3SizeMb(durations);
+  }, [matchResult, skippedTracks, chosenVideoByTrack]);
+
   return (
     <div>
       <div className="stepper">
@@ -471,7 +517,7 @@ export default function AlbumWizard({
           {editionsData && (
             <div style={{ marginTop: 18 }}>
               {editionsData.clarifying_question && (
-                <div className="banner info">💬 {editionsData.clarifying_question}</div>
+                <div className="banner info">{editionsData.clarifying_question}</div>
               )}
 
               {editionsData.options.length > 0 && (
@@ -538,6 +584,11 @@ export default function AlbumWizard({
                 <span className="badge official">Verified via {tracklist.source}</span>
                 {tracklist.year && <span className="badge">{tracklist.year}</span>}
                 <span className="badge">{tracklist.tracks.length} tracks</span>
+                {step2SizeSummary.totalMb > 0 && (
+                  <span className="badge">
+                    Est. {formatEstimatedMb(step2SizeSummary.totalMb)} ({selectedTracks.size} selected)
+                  </span>
+                )}
               </div>
               <h2 style={{ margin: "0 0 4px" }}>{tracklist.album}</h2>
               <div className="muted">
@@ -560,7 +611,12 @@ export default function AlbumWizard({
               <button
                 className="btn secondary small"
                 type="button"
-                onClick={() => setSelectedTracks(new Set(tracklist.tracks.map((t) => t.track)))}
+                onClick={() => {
+                  const all = tracklist.tracks
+                    .filter((t) => !excludeLiveTracks || !step2LiveTrackSet.has(t.track))
+                    .map((t) => t.track);
+                  setSelectedTracks(new Set(all));
+                }}
               >
                 Select All
               </button>
@@ -572,43 +628,73 @@ export default function AlbumWizard({
                 Clear All
               </button>
             </div>
-            <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={ignoreHistory}
-                onChange={(e) => setIgnoreHistory(e.target.checked)}
-              />
-              Allow re-downloading tracks already in my history
-            </label>
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
+              <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={excludeLiveTracks}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setExcludeLiveTracks(checked);
+                    setSelectedTracks((prev) => {
+                      const next = new Set(prev);
+                      if (checked) {
+                        for (const trk of step2LiveTrackSet) next.delete(trk);
+                      } else {
+                        for (const trk of step2LiveTrackSet) next.add(trk);
+                      }
+                      return next;
+                    });
+                  }}
+                />
+                Exclude live tracks ({step2LiveTrackSet.size} detected)
+              </label>
+              <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={ignoreHistory}
+                  onChange={(e) => setIgnoreHistory(e.target.checked)}
+                />
+                Allow re-downloading tracks already in my history
+              </label>
+            </div>
           </div>
 
           <div className="track-list" style={{ maxHeight: 420, overflowY: "auto", marginBottom: 16 }}>
-            {tracklist.tracks.map((t) => (
-              <label key={t.track} className="track-row" style={{ cursor: "pointer" }}>
-                <span className="track-left">
-                  <input
-                    type="checkbox"
-                    checked={selectedTracks.has(t.track)}
-                    onChange={(e) => {
-                      const next = new Set(selectedTracks);
-                      if (e.target.checked) next.add(t.track);
-                      else next.delete(t.track);
-                      setSelectedTracks(next);
-                    }}
-                  />
-                  <span className="muted" style={{ width: 26 }}>
-                    {String(t.track).padStart(2, "0")}.
+            {tracklist.tracks.map((t) => {
+              const estSize = formatEstimatedMb(estimateMp3SizeMb(t.duration_sec));
+              const isLive = step2LiveTrackSet.has(t.track);
+              return (
+                <label key={t.track} className="track-row" style={{ cursor: "pointer" }}>
+                  <span className="track-left">
+                    <input
+                      type="checkbox"
+                      checked={selectedTracks.has(t.track)}
+                      onChange={(e) => {
+                        const next = new Set(selectedTracks);
+                        if (e.target.checked) next.add(t.track);
+                        else next.delete(t.track);
+                        setSelectedTracks(next);
+                      }}
+                    />
+                    <span className="muted" style={{ width: 26 }}>
+                      {String(t.track).padStart(2, "0")}.
+                    </span>
+                    <span>{t.title}</span>
+                    {isLive && <span className="badge warn">Live</span>}
                   </span>
-                  <span>{t.title}</span>
-                </span>
-                <span className="muted">{formatDuration(t.duration_sec)}</span>
-              </label>
-            ))}
+                  <span className="muted">
+                    {formatDuration(t.duration_sec)}
+                    {estSize ? ` · ${estSize}` : ""}
+                  </span>
+                </label>
+              );
+            })}
           </div>
 
           <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
             <button className="btn secondary" type="button" onClick={() => setStep(1)}>
-              ← Change Edition
+              Change Edition
             </button>
             <button
               className="btn"
@@ -617,7 +703,9 @@ export default function AlbumWizard({
               disabled={Boolean(loadingMsg) || selectedTracks.size === 0 || !runnerOnline || runnerPaused}
             >
               {loadingMsg && <span className="spinner sm" />}
-              {loadingMsg ? "Searching YouTube..." : `Find & Verify YouTube Audio (${selectedTracks.size} tracks) →`}
+              {loadingMsg
+                ? "Searching YouTube..."
+                : `Find & Verify YouTube Audio (${selectedTracks.size} tracks${step2SizeSummary.totalMb > 0 ? ` · ${formatEstimatedMb(step2SizeSummary.totalMb)}` : ""})`}
             </button>
           </div>
 
@@ -634,9 +722,47 @@ export default function AlbumWizard({
       {step === 3 && tracklist && matchResult && (
         <div className="card">
           <h2 style={{ marginBottom: 6 }}>Review Verified YouTube Matches</h2>
-          <p className="muted" style={{ marginTop: 0, marginBottom: 14 }}>
+          <p className="muted" style={{ marginTop: 0, marginBottom: 12 }}>
             Official channels are prioritized automatically. You can swap any track to an alternate upload or skip it before downloading.
           </p>
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              marginBottom: 14,
+            }}
+          >
+            <span className="badge">
+              Selected: {readyToDownloadCount} track{readyToDownloadCount === 1 ? "" : "s"}
+              {step3SizeSummary.totalMb > 0 ? ` · Est. total ${formatEstimatedMb(step3SizeSummary.totalMb)}` : ""}
+            </span>
+            {step3LiveTrackSet.size > 0 && (
+              <label className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={excludeLiveMatched}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setExcludeLiveMatched(checked);
+                    setSkippedTracks((prev) => {
+                      const next = new Set(prev);
+                      if (checked) {
+                        for (const trk of step3LiveTrackSet) next.add(trk);
+                      } else {
+                        for (const trk of step3LiveTrackSet) next.delete(trk);
+                      }
+                      return next;
+                    });
+                  }}
+                />
+                Exclude live tracks ({step3LiveTrackSet.size} detected)
+              </label>
+            )}
+          </div>
 
           {matchResult.matched_count === 0 && matchResult.full_album_option && (
             <div className="banner warn" style={{ flexDirection: "column", alignItems: "flex-start" }}>
@@ -644,7 +770,11 @@ export default function AlbumWizard({
                 <strong>No individual tracks found — 1 full-album upload available:</strong>
                 <div style={{ marginTop: 4 }}>
                   {matchResult.full_album_option.candidate.title} — {matchResult.full_album_option.candidate.channel} (
-                  {formatDuration(matchResult.full_album_option.candidate.duration)})
+                  {formatDuration(matchResult.full_album_option.candidate.duration)}
+                  {formatEstimatedMb(estimateMp3SizeMb(matchResult.full_album_option.candidate.duration))
+                    ? ` · ${formatEstimatedMb(estimateMp3SizeMb(matchResult.full_album_option.candidate.duration))}`
+                    : ""}
+                  )
                 </div>
                 {matchResult.full_album_option.reason && (
                   <div className="muted">{matchResult.full_album_option.reason}</div>
@@ -666,6 +796,8 @@ export default function AlbumWizard({
               const selectedId = chosenVideoByTrack[item.track] || item.selected_id || "";
               const currentCand = item.candidates.find((c) => c.id === selectedId);
               const isSkipped = skippedTracks.has(item.track);
+              const displayDur = currentCand?.duration ?? item.duration_sec;
+              const estTrackSize = formatEstimatedMb(estimateMp3SizeMb(displayDur));
 
               return (
                 <div key={item.track} className="track-row" style={{ opacity: isSkipped ? 0.55 : 1 }}>
@@ -674,7 +806,10 @@ export default function AlbumWizard({
                       <strong>
                         {String(item.track).padStart(2, "0")}. {item.title}
                       </strong>
-                      <span className="muted">({formatDuration(item.duration_sec)})</span>
+                      <span className="muted">
+                        ({formatDuration(displayDur)}
+                        {estTrackSize ? ` · ${estTrackSize}` : ""})
+                      </span>
                       {currentCand && (currentCand.is_art_track || (currentCand.auth_tier ?? 2) === 0) && (
                         <span
                           className="badge official"
@@ -684,12 +819,13 @@ export default function AlbumWizard({
                               : "Official Topic / Studio Audio"
                           }
                         >
-                          {currentCand.album_match ? "Studio Master ✓" : "Studio Audio"}
+                          {currentCand.album_match ? "Studio Master" : "Studio Audio"}
                         </span>
                       )}
                       {currentCand && !currentCand.is_art_track && (currentCand.auth_tier ?? 2) === 1 && (
                         <span className="badge official">Official</span>
                       )}
+                      {step3LiveTrackSet.has(item.track) && <span className="badge warn">Live</span>}
                       {item.is_long && <span className="badge warn">&gt;10 min</span>}
                     </div>
 
@@ -698,18 +834,21 @@ export default function AlbumWizard({
                         <a href={currentCand.url} target="_blank" rel="noreferrer">
                           {currentCand.title}
                         </a>{" "}
-                        — {currentCand.channel} · {formatDuration(currentCand.duration)}{" "}
+                        — {currentCand.channel} · {formatDuration(currentCand.duration)}
+                        {formatEstimatedMb(estimateMp3SizeMb(currentCand.duration))
+                          ? ` · ${formatEstimatedMb(estimateMp3SizeMb(currentCand.duration))}`
+                          : ""}{" "}
                         {formatViews(currentCand.views)}
                       </div>
                     )}
                     {item.status === "already_downloaded" && (
                       <div className="muted" style={{ marginTop: 4 }}>
-                        ⏭️ Already in your download history
+                        Already in your download history
                       </div>
                     )}
                     {item.status === "unmatched" && (
                       <div style={{ color: "#fca5a5", fontSize: "0.84rem", marginTop: 4 }}>
-                        ❌ No valid upload found {item.reason ? `(${item.reason})` : ""}
+                        No valid upload found {item.reason ? `(${item.reason})` : ""}
                       </div>
                     )}
                   </div>
@@ -724,17 +863,21 @@ export default function AlbumWizard({
                             setChosenVideoByTrack((prev) => ({ ...prev, [item.track]: e.target.value }))
                           }
                         >
-                          {item.candidates.map((c, idx) => (
-                            <option key={c.id} value={c.id}>
-                              #{idx + 1}{" "}
-                              {c.is_art_track || (c.auth_tier ?? 2) === 0
-                                ? "[Studio] "
-                                : (c.auth_tier ?? 2) === 1
-                                  ? "[Official] "
-                                  : ""}
-                              {c.channel} ({formatDuration(c.duration)})
-                            </option>
-                          ))}
+                          {item.candidates.map((c, idx) => {
+                            const candEst = formatEstimatedMb(estimateMp3SizeMb(c.duration));
+                            return (
+                              <option key={c.id} value={c.id}>
+                                #{idx + 1}{" "}
+                                {c.is_art_track || (c.auth_tier ?? 2) === 0
+                                  ? "[Studio] "
+                                  : (c.auth_tier ?? 2) === 1
+                                    ? "[Official] "
+                                    : ""}
+                                {c.channel} ({formatDuration(c.duration)}
+                                {candEst ? ` · ${candEst}` : ""})
+                              </option>
+                            );
+                          })}
                         </select>
                       )}
                       <button
@@ -758,7 +901,7 @@ export default function AlbumWizard({
 
           <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
             <button className="btn secondary" type="button" onClick={() => setStep(2)}>
-              ← Back to Tracklist
+              Back to Tracklist
             </button>
             <button
               className="btn success"
@@ -766,7 +909,8 @@ export default function AlbumWizard({
               onClick={() => handleStartDownload(false)}
               disabled={Boolean(loadingMsg) || readyToDownloadCount === 0 || !runnerOnline || runnerPaused}
             >
-              Start Downloading ({readyToDownloadCount} tracks)
+              Start Downloading ({readyToDownloadCount} tracks
+              {step3SizeSummary.totalMb > 0 ? ` · ${formatEstimatedMb(step3SizeSummary.totalMb)}` : ""})
             </button>
           </div>
         </div>
@@ -826,13 +970,13 @@ export default function AlbumWizard({
             onMarkJobSaved(jobState.job_id);
             setConfirmingReset(false);
             setFolderStatusMsg(
-              `✅ Created folder "${res.folderName}" and saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} directly to your PC.`
+              `Created folder "${res.folderName}" and saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} directly to your PC.`
             );
           } catch (err) {
             if (err instanceof DOMException && err.name === "AbortError") {
               setFolderStatusMsg(null);
             } else {
-              setFolderStatusMsg(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+              setFolderStatusMsg(`${err instanceof Error ? err.message : String(err)}`);
             }
           } finally {
             setFolderSaving(false);
@@ -864,7 +1008,6 @@ export default function AlbumWizard({
                       setConfirmingReset(false);
                     }}
                   >
-                    ⬇{" "}
                     {primaryTarget.isSingleMp3
                       ? "Download MP3"
                       : `Download Complete Album (.zip${jobState.zip_size_mb ? ` · ${jobState.zip_size_mb.toFixed(1)} MB` : ""})`}
@@ -877,7 +1020,7 @@ export default function AlbumWizard({
                       onClick={handleSaveToFolder}
                       title="Pick your Music or Downloads folder — creates an album subfolder and saves all MP3s inside automatically"
                     >
-                      {folderSaving ? "Saving to Folder..." : "📁 Save to Album Folder"}
+                      {folderSaving ? "Saving to Folder..." : "Save to Album Folder"}
                     </button>
                   )}
                 </div>
@@ -919,10 +1062,10 @@ export default function AlbumWizard({
             {jobState.status === "completed" && (
               <div className="banner success">
                 <span>
-                  🎉 Ready! All MP3s include official ID3v2.3 tags and embedded album artwork (extracting the .zip creates an
+                  Ready! All MP3s include official ID3v2.3 tags and embedded album artwork (extracting the .zip creates an
                   album folder automatically). Even if you leave this screen, you can re-download from{" "}
-                  <strong>⬇ Downloads</strong> in the top bar for ~25 minutes.
-                  {isJobSaved && " · ✓ Marked saved to your device."}
+                  <strong>Downloads</strong> in the top bar for ~25 minutes.
+                  {isJobSaved && " · Marked saved to your device."}
                 </span>
                 <button className="btn secondary small" type="button" onClick={onOpenDownloads}>
                   Open Ready Downloads
@@ -932,7 +1075,7 @@ export default function AlbumWizard({
 
             {autoDownloadNotice && (
               <div className="banner info">
-                <span>ℹ️ {autoDownloadNotice}</span>
+                <span>{autoDownloadNotice}</span>
               </div>
             )}
 
@@ -1011,7 +1154,7 @@ export default function AlbumWizard({
                             if (doneCount === 1) onMarkJobSaved(jobState.job_id);
                           }}
                         >
-                          ⬇ MP3
+                          MP3
                         </a>
                       )}
                     </div>
@@ -1030,9 +1173,9 @@ export default function AlbumWizard({
                 <div style={{ fontSize: "0.86rem", opacity: 0.95 }}>
                   {jobState.status === "completed"
                     ? autoDownloadNotice
-                      ? "Auto-download was triggered, so check your device's Downloads folder first — or save it directly below. Even if you continue, the files remain accessible under ⬇ Downloads in the top bar for ~25 minutes."
-                      : "You haven't clicked Download yet. Save it now, or continue — the files will still remain accessible under ⬇ Downloads in the top bar for ~25 minutes."
-                    : "Leaving this view won't cancel the download — you can track progress and grab the files anytime from ⬇ Downloads in the top bar."}
+                      ? "Auto-download was triggered, so check your device's Downloads folder first — or save it directly below. Even if you continue, the files remain accessible under Downloads in the top bar for ~25 minutes."
+                      : "You haven't clicked Download yet. Save it now, or continue — the files will still remain accessible under Downloads in the top bar for ~25 minutes."
+                    : "Leaving this view won't cancel the download — you can track progress and grab the files anytime from Downloads in the top bar."}
                 </div>
                 <div className="confirm-leave-actions">
                   {(jobState.zip_ready || doneCount > 0) && (
@@ -1045,7 +1188,7 @@ export default function AlbumWizard({
                         setConfirmingReset(false);
                       }}
                     >
-                      ⬇ {primaryTarget.isSingleMp3 ? "Save MP3 Now" : "Save Album (.zip) Now"}
+                      {primaryTarget.isSingleMp3 ? "Save MP3 Now" : "Save Album (.zip) Now"}
                     </a>
                   )}
                   {canPickFolder && doneCount > 0 && (
@@ -1055,7 +1198,7 @@ export default function AlbumWizard({
                       disabled={folderSaving}
                       onClick={handleSaveToFolder}
                     >
-                      📁 Save to Album Folder
+                      Save to Album Folder
                     </button>
                   )}
                   <button className="btn secondary small" type="button" onClick={resetToNewAlbum}>
@@ -1082,7 +1225,7 @@ export default function AlbumWizard({
                   Download Another Album
                 </button>
                 <button className="btn secondary" type="button" onClick={onOpenDownloads}>
-                  ⬇ Ready Downloads
+                  Ready Downloads
                 </button>
               </div>
             )}

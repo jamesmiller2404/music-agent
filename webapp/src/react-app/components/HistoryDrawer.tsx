@@ -60,7 +60,7 @@ export default function HistoryDrawer({
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
           <h2 style={{ margin: 0 }}>Settings &amp; My History</h2>
           <button className="btn secondary small" type="button" onClick={onClose}>
-            ✕
+            Close
           </button>
         </div>
 

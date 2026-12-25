@@ -1,12 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   createDownloadJob,
+  estimateMp3SizeMb,
   fetchJobState,
   formatDuration,
+  formatEstimatedMb,
   formatUploadDate,
   formatViews,
   getJobDownloadUrl,
   searchCuratedTracks,
+  sumEstimatedMp3SizeMb,
 } from "../api/client";
 import type { JobStateResponse, TrackSearchResponse } from "../types";
 import {
@@ -416,12 +419,12 @@ export default function TrackSearchView({
 
       {result && (
         <div style={{ marginTop: 16 }}>
-          {result.dedup_note && <div className="banner info">🧹 {result.dedup_note}</div>}
+          {result.dedup_note && <div className="banner info">{result.dedup_note}</div>}
 
           {(result.looks_like_album || result.selected.some((s) => s.is_full_album)) && (
             <div className="banner warn">
               <span>
-                💡 Looking for the complete album/soundtrack{" "}
+                Looking for the complete album/soundtrack{" "}
                 <strong>&quot;{result.album_suggestion || query}&quot;</strong> with verified editions &amp; individual tracks?
               </span>
               <button
@@ -429,7 +432,7 @@ export default function TrackSearchView({
                 type="button"
                 onClick={() => onSwitchToAlbumMode(result.album_suggestion || query)}
               >
-                Switch to Complete Album Mode →
+                Switch to Complete Album Mode
               </button>
             </div>
           )}
@@ -441,11 +444,19 @@ export default function TrackSearchView({
             </div>
           )}
 
-          {result.selected.length > 0 && !jobState && (
+          {result.selected.length > 0 && !jobState && (() => {
+            const selectedSize = sumEstimatedMp3SizeMb(
+              result.selected.filter((s) => selectedIds.has(s.id)).map((s) => s.duration)
+            );
+            const selectedSizeLabel =
+              selectedIds.size > 0 && selectedSize.totalMb > 0
+                ? ` · ${formatEstimatedMb(selectedSize.totalMb)}`
+                : "";
+            return (
             <>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 10, flexWrap: "wrap" }}>
                 <span className="muted">
-                  Showing {result.selected.length} result{result.selected.length === 1 ? "" : "s"} ({selectedIds.size} selected)
+                  Showing {result.selected.length} result{result.selected.length === 1 ? "" : "s"} ({selectedIds.size} selected{selectedSizeLabel})
                 </span>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
@@ -467,6 +478,7 @@ export default function TrackSearchView({
               <div className="track-list" style={{ marginBottom: 14 }}>
                 {result.selected.map((item) => {
                   const isLong = Boolean(item.duration && item.duration > 600);
+                  const estSize = formatEstimatedMb(estimateMp3SizeMb(item.duration));
                   return (
                     <label key={item.id} className="track-row" style={{ cursor: "pointer" }}>
                       <span className="track-left">
@@ -497,9 +509,10 @@ export default function TrackSearchView({
                           <div className="muted track-meta-row">
                             <span>{item.channel}</span>
                             {item.upload_date && (
-                              <span className="track-date-pill">📅 {formatUploadDate(item.upload_date)}</span>
+                              <span className="track-date-pill">{formatUploadDate(item.upload_date)}</span>
                             )}
                             <span>{formatDuration(item.duration)}</span>
+                            {estSize && <span>{estSize}</span>}
                             {item.views !== null && item.views !== undefined && (
                               <span>{formatViews(item.views)}</span>
                             )}
@@ -507,7 +520,7 @@ export default function TrackSearchView({
                         </div>
                       </span>
                       <a href={item.url} target="_blank" rel="noreferrer" className="muted" onClick={(e) => e.stopPropagation()}>
-                        Preview ↗
+                        Preview
                       </a>
                     </label>
                   );
@@ -520,10 +533,11 @@ export default function TrackSearchView({
                 onClick={handleDownloadSelected}
                 disabled={loading || selectedIds.size === 0 || !runnerOnline || runnerPaused}
               >
-                Download Selected ({selectedIds.size} track{selectedIds.size === 1 ? "" : "s"})
+                Download Selected ({selectedIds.size} track{selectedIds.size === 1 ? "" : "s"}{selectedSizeLabel})
               </button>
             </>
-          )}
+            );
+          })()}
 
           {jobState && (() => {
             const overallPct =
@@ -548,13 +562,13 @@ export default function TrackSearchView({
                 onMarkJobSaved(jobState.job_id);
                 setConfirmingNewSearch(false);
                 setFolderStatusMsg(
-                  `✅ Created folder "${res.folderName}" and saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} directly to your PC.`
+                  `Created folder "${res.folderName}" and saved ${res.savedCount} MP3${res.savedCount === 1 ? "" : "s"} directly to your PC.`
                 );
               } catch (err) {
                 if (err instanceof DOMException && err.name === "AbortError") {
                   setFolderStatusMsg(null);
                 } else {
-                  setFolderStatusMsg(`⚠️ ${err instanceof Error ? err.message : String(err)}`);
+                  setFolderStatusMsg(`${err instanceof Error ? err.message : String(err)}`);
                 }
               } finally {
                 setFolderSaving(false);
@@ -572,7 +586,7 @@ export default function TrackSearchView({
                     <div className="muted" style={{ fontSize: "0.82rem" }}>
                       {jobState.total_downloaded_mb ? `${jobState.total_downloaded_mb.toFixed(2)} MB downloaded` : ""}
                       {expiryText ? `${jobState.total_downloaded_mb ? " · " : ""}${expiryText}` : ""}
-                      {isJobSaved ? " · ✓ Saved to device" : ""}
+                      {isJobSaved ? " · Saved to device" : ""}
                     </div>
                   </div>
                   {(jobState.zip_ready || doneCount > 0) && (
@@ -586,7 +600,6 @@ export default function TrackSearchView({
                           setConfirmingNewSearch(false);
                         }}
                       >
-                        ⬇{" "}
                         {primaryTarget.isSingleMp3
                           ? "Download MP3"
                           : `Download All (.zip${jobState.zip_size_mb ? ` · ${jobState.zip_size_mb.toFixed(1)} MB` : ""})`}
@@ -598,7 +611,7 @@ export default function TrackSearchView({
                           disabled={folderSaving}
                           onClick={handleSaveToFolder}
                         >
-                          {folderSaving ? "Saving..." : "📁 Save to Folder"}
+                          {folderSaving ? "Saving..." : "Save to Folder"}
                         </button>
                       )}
                     </div>
@@ -611,7 +624,7 @@ export default function TrackSearchView({
 
                 {autoDownloadNotice && (
                   <div className="banner info">
-                    <span>ℹ️ {autoDownloadNotice}</span>
+                    <span>{autoDownloadNotice}</span>
                   </div>
                 )}
 
@@ -627,7 +640,7 @@ export default function TrackSearchView({
                       Confirm before starting a new search — did you save these tracks?
                     </div>
                     <div style={{ fontSize: "0.86rem", opacity: 0.95 }}>
-                      Save them now below, or continue — they remain accessible under <strong>⬇ Downloads</strong> in the top
+                      Save them now below, or continue — they remain accessible under <strong>Downloads</strong> in the top
                       bar for ~25 minutes.
                     </div>
                     <div className="confirm-leave-actions">
@@ -641,7 +654,7 @@ export default function TrackSearchView({
                             setConfirmingNewSearch(false);
                           }}
                         >
-                          ⬇ {primaryTarget.isSingleMp3 ? "Save MP3 Now" : "Save All (.zip) Now"}
+                          {primaryTarget.isSingleMp3 ? "Save MP3 Now" : "Save All (.zip) Now"}
                         </a>
                       )}
                       {canPickFolder && doneCount > 0 && (
@@ -651,7 +664,7 @@ export default function TrackSearchView({
                           disabled={folderSaving}
                           onClick={handleSaveToFolder}
                         >
-                          📁 Save to Folder
+                          Save to Folder
                         </button>
                       )}
                       <button className="btn secondary small" type="button" onClick={() => void executeSearch()}>
@@ -757,7 +770,7 @@ export default function TrackSearchView({
                                 if (doneCount === 1) onMarkJobSaved(jobState.job_id);
                               }}
                             >
-                              ⬇ MP3
+                              MP3
                             </a>
                           )}
                         </div>
@@ -769,7 +782,7 @@ export default function TrackSearchView({
                 {jobState.status === "completed" && (
                   <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
                     <button className="btn secondary small" type="button" onClick={onOpenDownloads}>
-                      ⬇ Open Ready Downloads
+                      Open Ready Downloads
                     </button>
                   </div>
                 )}

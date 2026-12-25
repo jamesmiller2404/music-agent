@@ -124,7 +124,7 @@ export default function DiscographyView({ onPickAlbum }: DiscographyViewProps) {
 
       {data && (
         <div style={{ marginTop: 18 }}>
-          {data.note && <div className="banner info">💬 {data.note}</div>}
+          {data.note && <div className="banner info">{data.note}</div>}
 
           <div
             style={{
@@ -185,7 +185,7 @@ export default function DiscographyView({ onPickAlbum }: DiscographyViewProps) {
                 </div>
                 <div style={{ fontWeight: 600, fontSize: "0.95rem" }}>{album.title}</div>
                 <div className="muted" style={{ fontSize: "0.8rem", marginTop: 4 }}>
-                  Click to view editions →
+                  Click to view editions
                 </div>
               </button>
             ))}

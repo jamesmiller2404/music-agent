@@ -246,7 +246,7 @@ export default function App() {
             }}
             title="View active and recently completed downloads (kept ready for ~25 min)"
           >
-            ⬇ Downloads
+            Downloads
             {stagedJobs.length > 0 && (
               <span className="pill-count">
                 {unsavedReadyCount > 0
@@ -274,8 +274,8 @@ export default function App() {
           <div className="health-banner-body">
             <div className="health-banner-title">
               {errorChecks.length > 0
-                ? "⚠️ Action needed — one or more services are not running properly"
-                : "⚠️ Service notice — app is running locally with a warning"}
+                ? "Action needed — one or more services are not running properly"
+                : "Service notice — app is running locally with a warning"}
             </div>
             <ul className="health-issue-list">
               {failingChecks.map((chk) => (
@@ -313,7 +313,7 @@ export default function App() {
       {me && failingChecks.length === 0 && !runnerOnline && (
         <div className="banner error">
           <span>
-            ⚠️ {me.runner.error || "The download server on the host PC is currently offline."}
+            {me.runner.error || "The download server on the host PC is currently offline."}
             {me.runner.action ? ` ${me.runner.action}` : ""}
           </span>
         </div>
@@ -382,21 +382,21 @@ export default function App() {
           className={`tab-btn ${tab === "album" ? "active" : ""}`}
           onClick={() => setTab("album")}
         >
-          💿 Complete Album
+          Complete Album
         </button>
         <button
           type="button"
           className={`tab-btn ${tab === "discography" ? "active" : ""}`}
           onClick={() => setTab("discography")}
         >
-          🎸 Artist Discography
+          Artist Discography
         </button>
         <button
           type="button"
           className={`tab-btn ${tab === "tracks" ? "active" : ""}`}
           onClick={() => setTab("tracks")}
         >
-          🎵 Track Search
+          Track Search
         </button>
       </nav>
 
