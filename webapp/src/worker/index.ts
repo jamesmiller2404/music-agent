@@ -266,6 +266,9 @@ app.patch("/api/admin/users/:id", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { password?: string; is_active?: boolean; role?: "admin" | "user" };
   if (body.is_active !== undefined && typeof body.is_active !== "boolean") return c.json({ error: "is_active must be a boolean." }, 400);
   if (body.role !== undefined && body.role !== "admin" && body.role !== "user") return c.json({ error: "Invalid role." }, 400);
+  if (body.password === undefined && body.is_active === undefined && body.role === undefined) {
+    return c.json({ error: "At least one account change is required." }, 400);
+  }
 
   const nextActive = body.is_active ?? (target.is_active === 1);
   const nextRole = body.role ?? target.role;
