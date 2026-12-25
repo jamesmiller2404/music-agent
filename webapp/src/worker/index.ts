@@ -246,7 +246,8 @@ app.post("/api/admin/users", async (c) => {
   const password = String(body.password || "");
   const passwordError = validatePassword(password);
   if (passwordError) return c.json({ error: passwordError }, 400);
-  const role = body.role === "admin" ? "admin" : "user";
+  if (body.role !== undefined && body.role !== "admin" && body.role !== "user") return c.json({ error: "Invalid role." }, 400);
+  const role = body.role || "user";
   try {
     const user = { id: crypto.randomUUID(), username, usernameNormalized: normalized, displayName,
       passwordHash: await hashPassword(password), role };
@@ -264,6 +265,8 @@ app.patch("/api/admin/users/:id", async (c) => {
   const target = await getUserById(c.env.DB, targetId);
   if (!target) return c.json({ error: "User not found." }, 404);
   const body = (await c.req.json().catch(() => ({}))) as { password?: string; is_active?: boolean; role?: "admin" | "user" };
+  if (body.is_active !== undefined && typeof body.is_active !== "boolean") return c.json({ error: "is_active must be a boolean." }, 400);
+  if (body.role !== undefined && body.role !== "admin" && body.role !== "user") return c.json({ error: "Invalid role." }, 400);
   if (body.password !== undefined) {
     const passwordError = validatePassword(String(body.password));
     if (passwordError) return c.json({ error: passwordError }, 400);
