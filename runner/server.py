@@ -979,7 +979,6 @@ class JobTrackReq(BaseModel):
 
 class CreateJobReq(BaseModel):
     job_id: str
-    user_email: str
     mode: str = "album"
     album_label: str
     artist: Optional[str] = None
@@ -1152,6 +1151,8 @@ def yt_search_batch(
 @app.post("/jobs", dependencies=[Depends(verify_secret)])
 def create_job(
     req: CreateJobReq,
+    x_user_id: str = Header(...),
+    x_user_email: str = Header(default="remote-user"),
     telemetry: dict[str, str] = Depends(extract_telemetry_headers),
 ):
     if indicator.paused:
@@ -1159,9 +1160,12 @@ def create_job(
     if not FFMPEG_DIR:
         raise HTTPException(status_code=503, detail="FFmpeg is not configured on the host PC.")
 
+    if not x_user_id.strip():
+        raise HTTPException(status_code=401, detail="Authenticated user identity is required.")
     job_record = {
         "job_id": req.job_id,
-        "user_email": req.user_email,
+        "user_id": x_user_id,
+        "user_email": x_user_email,
         "mode": req.mode,
         "album_label": req.album_label,
         "artist": req.artist,
@@ -1204,6 +1208,8 @@ def create_job(
     }
 
     with jobs_lock:
+        if req.job_id in jobs_store:
+            raise HTTPException(status_code=409, detail="Duplicate job identifier.")
         jobs_store[req.job_id] = job_record
     job_queue.put(req.job_id)
     indicator.set_queue_depth(job_queue.qsize())
@@ -1289,22 +1295,22 @@ def _serialize_job(job: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/jobs", dependencies=[Depends(verify_secret)])
-def list_jobs(x_user_email: str = Header(default="remote-user")):
+def list_jobs(x_user_id: str = Header(...)):
     with jobs_lock:
         user_jobs = [
             _serialize_job(j)
             for j in jobs_store.values()
-            if j.get("user_email") == x_user_email
+            if j.get("user_id") == x_user_id
         ]
     user_jobs.sort(key=lambda j: float(j.get("created_at") or 0), reverse=True)
     return {"jobs": user_jobs}
 
 
 @app.get("/jobs/{job_id}", dependencies=[Depends(verify_secret)])
-def get_job(job_id: str, x_user_email: str = Header(default="remote-user")):
+def get_job(job_id: str, x_user_id: str = Header(...)):
     with jobs_lock:
         job = jobs_store.get(job_id)
-        if not job or job["user_email"] != x_user_email:
+        if not job or job["user_id"] != x_user_id:
             raise HTTPException(status_code=404, detail="Job not found.")
         return _serialize_job(job)
 
