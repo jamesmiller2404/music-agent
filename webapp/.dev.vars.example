@@ -1,5 +1,6 @@
-# Copy this file to webapp/.dev.vars for local development (never commit .dev.vars!)
+# Copy to webapp/.dev.vars for local development. Never commit .dev.vars.
 GEMINI_API_KEY=your_gemini_api_key_here
-APP_PASSWORD=pick_a_shared_passcode_for_friends
+SESSION_SECRET=replace_with_at_least_32_random_characters
+INITIAL_ADMIN_SETUP_TOKEN=one_time_random_setup_token
 RUNNER_SECRET=change_me_to_a_long_random_secret
 LOCAL_RUNNER_URL=http://127.0.0.1:8787
