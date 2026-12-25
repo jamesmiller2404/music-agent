@@ -1,6 +1,9 @@
 import unittest
 
-from safe_urls import canonicalize_youtube_url, validate_artwork_url
+try:
+    from .safe_urls import canonicalize_youtube_url, validate_artwork_url
+except ImportError:
+    from safe_urls import canonicalize_youtube_url, validate_artwork_url
 
 
 class UrlValidationTests(unittest.TestCase):
