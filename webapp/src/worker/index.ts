@@ -136,8 +136,9 @@ function safeUser(user: UserRow) {
 app.get("/api/auth/status", async (c) => {
   const secret = sessionSecret(c.env);
   const setupRequired = !(await countUsers(c.env.DB));
-  if (!secret) return c.json({ authenticated: false, auth_required: true, user_name: null, misconfigured: true, setup_required: setupRequired, setup_enabled: Boolean(c.env.INITIAL_ADMIN_SETUP_TOKEN) });
-  if (setupRequired) return c.json({ authenticated: false, auth_required: true, user_name: null, setup_required: true, setup_enabled: Boolean(c.env.INITIAL_ADMIN_SETUP_TOKEN) });
+  const setupEnabled = Boolean((c.env.INITIAL_ADMIN_SETUP_TOKEN || "").trim());
+  if (!secret) return c.json({ authenticated: false, auth_required: true, user_name: null, misconfigured: true, setup_required: setupRequired, setup_enabled: setupEnabled });
+  if (setupRequired) return c.json({ authenticated: false, auth_required: true, user_name: null, setup_required: true, setup_enabled: setupEnabled });
   const session = await verifySessionFromRequest(c.req.raw, secret);
   if (!session) return c.json({ authenticated: false, auth_required: true, user_name: null, setup_required: false });
   const user = await getUserById(c.env.DB, session.userId);
