@@ -1,9 +1,11 @@
+import socket
 import unittest
+from unittest.mock import patch
 
 try:
-    from .safe_urls import canonicalize_youtube_url, validate_artwork_url
+    from .safe_urls import canonicalize_youtube_url, validate_artwork_url, _resolve_public_ip
 except ImportError:
-    from safe_urls import canonicalize_youtube_url, validate_artwork_url
+    from safe_urls import canonicalize_youtube_url, validate_artwork_url, _resolve_public_ip
 
 
 class UrlValidationTests(unittest.TestCase):
@@ -24,6 +26,7 @@ class UrlValidationTests(unittest.TestCase):
             "https://127.0.0.1/image.jpg",
             "https://user:pass@coverartarchive.org/image.jpg",
             "https://coverartarchive.org:8443/image.jpg",
+            "https://coverartarchive.org\\\\@127.0.0.1/image.jpg",
         ]
         for url in rejected:
             with self.subTest(url=url), self.assertRaises(ValueError):
@@ -55,6 +58,18 @@ class UrlValidationTests(unittest.TestCase):
         for url in rejected:
             with self.subTest(url=url), self.assertRaises(ValueError):
                 canonicalize_youtube_url(url)
+
+
+    def test_rejects_private_dns_answers(self):
+        private_answer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        with patch("safe_urls.socket.getaddrinfo", return_value=[private_answer]):
+            with self.assertRaises(ValueError):
+                _resolve_public_ip("coverartarchive.org", 443)
+
+    def test_pins_a_public_dns_answer(self):
+        public_answer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))
+        with patch("safe_urls.socket.getaddrinfo", return_value=[public_answer]):
+            self.assertEqual(_resolve_public_ip("coverartarchive.org", 443), "1.1.1.1")
 
 
 if __name__ == "__main__":
