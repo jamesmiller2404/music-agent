@@ -1,6 +1,8 @@
 const SESSION_COOKIE_NAME = "ma_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
-const PBKDF2_ITERATIONS = 600_000;
+// Cloudflare Workers' native WebCrypto PBKDF2 limit is 100,000 iterations.
+// Keep this compatible with the free Workers plan; do not raise without runtime validation.
+const PBKDF2_ITERATIONS = 100_000;
 
 function toBase64Url(bytes: Uint8Array): string {
   let binary = "";
