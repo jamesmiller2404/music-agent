@@ -860,9 +860,11 @@ async def lifespan(_app: FastAPI):
         print(f"✅ FFmpeg detected at: {FFMPEG_DIR}")
 
     if not RUNNER_SECRET:
-        print("⚠️ WARNING: RUNNER_SECRET is not set in .env — requests will not be authenticated.")
-    else:
-        print("✅ RUNNER_SECRET loaded from .env.")
+        raise RuntimeError(
+            "RUNNER_SECRET is required. Configure the same strong secret in the runner .env "
+            "and the Cloudflare Worker before starting the runner."
+        )
+    print("✅ RUNNER_SECRET loaded from .env.")
 
     tunnel_token = (os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
     if tunnel_token:
@@ -891,9 +893,9 @@ gemini_usage = GeminiUsageTracker(Path(__file__).resolve().parent / ".gemini_usa
 
 
 def verify_secret(x_runner_secret: Optional[str] = Header(default=None)):
-    if RUNNER_SECRET:
-        if not x_runner_secret or not hmac.compare_digest(x_runner_secret, RUNNER_SECRET):
-            raise HTTPException(status_code=401, detail="Invalid runner secret.")
+    # Fail closed: never expose runner APIs when the shared Worker/runner secret is absent.
+    if not RUNNER_SECRET or not x_runner_secret or not hmac.compare_digest(x_runner_secret, RUNNER_SECRET):
+        raise HTTPException(status_code=401, detail="Invalid runner secret.")
 
 
 def verify_monitor_token(token: str = Query(default="")):
