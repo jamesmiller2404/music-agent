@@ -4,10 +4,11 @@ import { bootstrapAdmin, loginWithPassword } from "../api/client";
 interface LoginScreenProps {
   misconfigured?: boolean;
   setupRequired?: boolean;
+  setupEnabled?: boolean;
   onSuccess: (userName: string, role: "admin" | "user") => void;
 }
 
-export default function LoginScreen({ misconfigured, setupRequired, onSuccess }: LoginScreenProps) {
+export default function LoginScreen({ misconfigured, setupRequired, setupEnabled, onSuccess }: LoginScreenProps) {
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -43,6 +44,7 @@ export default function LoginScreen({ misconfigured, setupRequired, onSuccess }:
           {setupRequired ? "Create the first administrator account." : "Sign in with your account."}
         </p>
 
+        {setupRequired && !setupEnabled && <div className="banner warn">Initial setup is not enabled. Configure INITIAL_ADMIN_SETUP_TOKEN and SESSION_SECRET in the Worker environment.</div>}
         {misconfigured && (
           <div className="banner warn">
             Server setup required: configure a SESSION_SECRET of at least 32 characters in the Worker environment.
@@ -84,7 +86,7 @@ export default function LoginScreen({ misconfigured, setupRequired, onSuccess }:
               </button>
             </div>
           </div>
-          <button className="btn" type="submit" disabled={loading || misconfigured}
+          <button className="btn" type="submit" disabled={loading || misconfigured || (setupRequired && !setupEnabled)}
             style={{ justifyContent: "center", marginTop: 4 }}>
             {loading && <span className="spinner sm" />}
             {loading ? "Please wait..." : setupRequired ? "Create Administrator" : "Sign In"}
