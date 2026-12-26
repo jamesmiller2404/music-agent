@@ -7,6 +7,7 @@ import HistoryDrawer from "./components/HistoryDrawer";
 import LoginScreen from "./components/LoginScreen";
 import AdminUsersPanel from "./components/AdminUsersPanel";
 import TrackSearchView from "./components/TrackSearchView";
+import VideoDownloader from "./components/VideoDownloader";
 import type { DiscographyAlbum, JobStateResponse, MeResponse } from "./types";
 import {
   loadAutoDownloadPref,
@@ -15,7 +16,7 @@ import {
   saveAutoDownloadPref,
 } from "./utils/downloadHelper";
 
-type ActiveTab = "album" | "discography" | "tracks";
+type ActiveTab = "album" | "discography" | "tracks" | "video";
 
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -405,7 +406,14 @@ export default function App() {
         </button>
         <button
           type="button"
-          className={`tab-btn ${tab === "tracks" ? "active" : ""}`}
+          className={`tab-btn ${tab === "video" ? "active" : ""}`}
+          onClick={() => setTab("video")}
+        >
+          Video Download
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${tab === "tracks" ? "active" : ""}`
           onClick={() => setTab("tracks")}
         >
           Track Search
@@ -432,6 +440,14 @@ export default function App() {
         </div>
         <div style={{ display: tab === "discography" ? "block" : "none" }}>
           <DiscographyView onPickAlbum={handlePickAlbumFromDisco} />
+        </div>
+        <div style={{ display: tab === "video" ? "block" : "none" }}>
+          <VideoDownloader
+            runnerOnline={runnerOnline}
+            runnerPaused={runnerPaused}
+            onJobsChanged={refreshJobs}
+            onOpenDownloads={() => { refreshJobs(); setDownloadsOpen(true); }}
+          />
         </div>
         <div style={{ display: tab === "tracks" ? "block" : "none" }}>
           <TrackSearchView
