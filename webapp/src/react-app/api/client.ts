@@ -6,6 +6,7 @@ import type {
   EditionsResponse,
   HistoryItem,
   JobStateResponse,
+  DownloadJobStateResponse,
   MeResponse,
   TrackSearchResponse,
   VerifiedTracklist,
