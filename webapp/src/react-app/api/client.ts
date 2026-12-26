@@ -172,6 +172,24 @@ export function createDownloadJob(payload: {
   });
 }
 
+export interface CreateVideoJobPayload {
+  url: string;
+  video_quality: "best" | "2160" | "1440" | "1080" | "720" | "480" | "360";
+  audio_enabled: boolean;
+  audio_quality: "best" | "320" | "256" | "192" | "128";
+}
+
+export function createVideoDownloadJob(payload: CreateVideoJobPayload): Promise<{ job_id: string; status: string; queue_position: number }> {
+  return apiJson("/api/video-jobs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getVideoJobDownloadUrl(jobId: string): string {
+  return `/api/video-jobs/${encodeURIComponent(jobId)}/download`;
+}
+
 export async function fetchJobs(): Promise<{ jobs: DownloadJobStateResponse[]; runner_offline?: boolean }> {
   const [audio, video] = await Promise.all([
     apiJson<{ jobs: JobStateResponse[]; runner_offline?: boolean }>("/api/jobs"),
