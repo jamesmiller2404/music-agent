@@ -74,12 +74,13 @@ def build_format_selector(
     if not audio_enabled:
         return (
             f"bestvideo{height_filter}[ext=mp4]/"
-            f"bestvideo{height_filter}/best{height_filter}"
+            f"bestvideo{height_filter}"
         )
 
     bitrate = _AUDIO_BITRATES[audio_quality]
     audio_filter = f"[abr<={bitrate}]" if bitrate else ""
     return (
+        f"bestvideo{height_filter}[ext=mp4]+bestaudio{audio_filter}[ext=m4a]/"
         f"bestvideo{height_filter}+bestaudio{audio_filter}/"
         f"bestvideo{height_filter}+bestaudio/best{height_filter}"
     )
@@ -129,13 +130,14 @@ def download_video(
         "noplaylist": True,
         "windowsfilenames": True,
         "trim_file_name": 180,
-        "merge_output_format": "mp4",
         "progress_hooks": [progress_hook],
         "quiet": True,
         "no_warnings": True,
         "logger": _SilentLogger(),
         "overwrites": False,
     }
+    if audio_enabled:
+        options["merge_output_format"] = "mp4"
     if ffmpeg_location:
         options["ffmpeg_location"] = ffmpeg_location
 
