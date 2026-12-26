@@ -7,6 +7,7 @@ import type {
   HistoryItem,
   JobStateResponse,
   DownloadJobStateResponse,
+  VideoJobStateResponse,
   MeResponse,
   TrackSearchResponse,
   VerifiedTracklist,
