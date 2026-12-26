@@ -1588,7 +1588,7 @@ def list_jobs(x_user_id: str = Header(...)):
         user_jobs = [
             _serialize_job(j)
             for j in jobs_store.values()
-            if j.get("user_id") == x_user_id
+            if j.get("user_id") == x_user_id and j.get("job_type") != "video"
         ]
     user_jobs.sort(key=lambda j: float(j.get("created_at") or 0), reverse=True)
     return {"jobs": user_jobs}
@@ -1598,7 +1598,7 @@ def list_jobs(x_user_id: str = Header(...)):
 def get_job(job_id: str, x_user_id: str = Header(...)):
     with jobs_lock:
         job = jobs_store.get(job_id)
-        if not job or job["user_id"] != x_user_id:
+        if not job or job.get("job_type") == "video" or job["user_id"] != x_user_id:
             raise HTTPException(status_code=404, detail="Job not found.")
         return _serialize_job(job)
 
@@ -1611,17 +1611,8 @@ def download_job_output(
 ):
     with jobs_lock:
         job = jobs_store.get(job_id)
-        if not job or job["user_id"] != x_user_id:
+        if not job or job.get("job_type") == "video" or job["user_id"] != x_user_id:
             raise HTTPException(status_code=404, detail="Job not found.")
-
-        if job.get("job_type") == "video":
-            if track is not None:
-                raise HTTPException(status_code=400, detail="Video jobs do not have track downloads.")
-            video_path = job.get("file_path")
-            if not video_path or not os.path.isfile(video_path):
-                raise HTTPException(status_code=404, detail="Video file not ready or expired.")
-            media_type = mimetypes.guess_type(video_path)[0] or "application/octet-stream"
-            return FileResponse(video_path, media_type=media_type, filename=job.get("filename") or Path(video_path).name)
 
         if track is not None:
             match = next((t for t in job["tracks"] if t["index"] == track and t.get("file_path")), None)
@@ -1633,6 +1624,45 @@ def download_job_output(
         if not zip_path or not os.path.isfile(zip_path):
             raise HTTPException(status_code=404, detail="Album ZIP not ready or expired.")
         return FileResponse(zip_path, media_type="application/zip", filename=job.get("zip_filename") or "album.zip")
+
+
+
+@app.get("/video-jobs", dependencies=[Depends(verify_secret)])
+def list_video_jobs(x_user_id: str = Header(...)):
+    with jobs_lock:
+        user_jobs = [
+            _serialize_job(job)
+            for job in jobs_store.values()
+            if job.get("job_type") == "video" and job.get("user_id") == x_user_id
+        ]
+    user_jobs.sort(key=lambda job: float(job.get("created_at") or 0), reverse=True)
+    return {"jobs": user_jobs}
+
+
+@app.get("/video-jobs/{job_id}", dependencies=[Depends(verify_secret)])
+def get_video_job(job_id: str, x_user_id: str = Header(...)):
+    with jobs_lock:
+        job = jobs_store.get(job_id)
+        if not job or job.get("job_type") != "video" or job.get("user_id") != x_user_id:
+            raise HTTPException(status_code=404, detail="Video job not found.")
+        return _serialize_job(job)
+
+
+@app.get("/video-jobs/{job_id}/download", dependencies=[Depends(verify_secret)])
+def download_video_job_output(job_id: str, x_user_id: str = Header(...)):
+    with jobs_lock:
+        job = jobs_store.get(job_id)
+        if not job or job.get("job_type") != "video" or job.get("user_id") != x_user_id:
+            raise HTTPException(status_code=404, detail="Video job not found.")
+        video_path = job.get("file_path")
+        if not video_path or not os.path.isfile(video_path):
+            raise HTTPException(status_code=404, detail="Video file not ready or expired.")
+        media_type = mimetypes.guess_type(video_path)[0] or "application/octet-stream"
+        return FileResponse(
+            video_path,
+            media_type=media_type,
+            filename=job.get("filename") or Path(video_path).name,
+        )
 
 
 # ---------------------------------------------------------------------------
