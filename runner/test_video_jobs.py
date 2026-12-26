@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from video_jobs import (
     build_format_selector,
@@ -15,6 +15,7 @@ class VideoUrlValidationTests(unittest.TestCase):
         urls = [
             "https://www.youtube.com/watch?v=abc123",
             "https://youtu.be/abc123",
+            "https://x.com:443/user/status/123",
             "https://x.com/user/status/123",
             "https://twitter.com/user/status/123",
             "https://www.facebook.com/watch/?v=123",
@@ -34,6 +35,7 @@ class VideoUrlValidationTests(unittest.TestCase):
             "https://evil.example/?url=https://x.com",
             "https://user:pass@x.com/user/status/123",
             "https://x.com:8443/user/status/123",
+            "https://x.com:/user/status/123",
             "file:///C:/video.mp4",
             "https://127.0.0.1/video",
             "",
