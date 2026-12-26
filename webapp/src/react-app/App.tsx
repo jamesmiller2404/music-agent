@@ -8,7 +8,7 @@ import LoginScreen from "./components/LoginScreen";
 import AdminUsersPanel from "./components/AdminUsersPanel";
 import TrackSearchView from "./components/TrackSearchView";
 import VideoDownloader from "./components/VideoDownloader";
-import type { DiscographyAlbum, JobStateResponse, MeResponse } from "./types";
+import type { DiscographyAlbum, DownloadJobStateResponse, MeResponse } from "./types";
 import {
   loadAutoDownloadPref,
   loadSavedJobIds,
@@ -33,7 +33,7 @@ export default function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [showHealthPanel, setShowHealthPanel] = useState(false);
-  const [stagedJobs, setStagedJobs] = useState<JobStateResponse[]>([]);
+  const [stagedJobs, setStagedJobs] = useState<DownloadJobStateResponse[]>([]);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [savedJobIds, setSavedJobIds] = useState<Set<string>>(() => loadSavedJobIds());
   const [autoDownload, setAutoDownloadState] = useState<boolean>(() => loadAutoDownloadPref());
@@ -113,8 +113,9 @@ export default function App() {
   }, [authenticated, refreshHealth, refreshJobs]);
 
   const activeJobsCount = stagedJobs.filter((j) => j.status === "queued" || j.status === "running").length;
-  const readyJobs = stagedJobs.filter(
-    (j) => j.status === "completed" && (j.zip_ready || j.tracks.some((t) => t.status === "done"))
+  const readyJobs = stagedJobs.filter((j) =>
+    j.status === "completed" &&
+    ("file_ready" in j ? j.file_ready : j.zip_ready || j.tracks.some((t) => t.status === "done"))
   );
   const unsavedReadyCount = readyJobs.filter((j) => !savedJobIds.has(j.job_id)).length;
 
