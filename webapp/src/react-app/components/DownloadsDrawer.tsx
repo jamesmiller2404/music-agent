@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { getJobDownloadUrl } from "../api/client";
-import type { JobStateResponse } from "../types";
+import type { DownloadJobStateResponse, JobStateResponse, VideoJobStateResponse } from "../types";
+import { getVideoJobDownloadUrl } from "../api/client";
 import {
   formatExpiryCountdown,
   getPrimaryDownloadTarget,
@@ -11,7 +12,7 @@ import {
 interface DownloadsDrawerProps {
   open: boolean;
   onClose: () => void;
-  jobs: JobStateResponse[];
+  jobs: DownloadJobStateResponse[];
   savedJobIds: Set<string>;
   onMarkJobSaved: (jobId: string) => void;
   onRefreshJobs: () => void;
@@ -104,10 +105,13 @@ export default function DownloadsDrawer({
         ) : (
           <div className="downloads-job-list">
             {jobs.map((job) => {
+              const isVideo = job.job_type === "video";
+              const videoJob = isVideo ? job as VideoJobStateResponse : null;
+              const audioJob = isVideo ? null : job as JobStateResponse;
               const isSaved = savedJobIds.has(job.job_id);
+              const doneTracks = audioJob?.tracks.filter((t) => t.status === "done") || [];
+              const primary = audioJob ? getPrimaryDownloadTarget(audioJob) : null;
               const isWorking = job.status === "queued" || job.status === "running";
-              const doneTracks = job.tracks.filter((t) => t.status === "done");
-              const primary = getPrimaryDownloadTarget(job);
               const expiry = formatExpiryCountdown(job.expires_in_sec);
               const isExpanded = expandedJobId === job.job_id;
               const folderMsg = folderStatusByJob[job.job_id];
@@ -126,8 +130,7 @@ export default function DownloadsDrawer({
                         {job.album_label}
                       </div>
                       <div className="muted" style={{ fontSize: "0.8rem", marginTop: 2 }}>
-                        {job.completed_tracks}/{job.total_tracks} track{job.total_tracks === 1 ? "" : "s"}
-                        {job.zip_size_mb ? ` · ${job.zip_size_mb.toFixed(1)} MB` : ""}
+                        {isVideo ? (videoJob?.file_size_mb ? `${videoJob.file_size_mb.toFixed(1)} MB` : "Single video") : `${audioJob?.completed_tracks || 0}/${audioJob?.total_tracks || 0} tracks${audioJob?.zip_size_mb ? ` · ${audioJob.zip_size_mb.toFixed(1)} MB` : ""}`}
                         {expiry ? ` · ${expiry}` : ""}
                       </div>
                     </div>
@@ -162,18 +165,19 @@ export default function DownloadsDrawer({
                     </div>
                   )}
 
-                  {(job.zip_ready || doneTracks.length > 0) && (
+                  {((isVideo && videoJob?.file_ready) || (!isVideo && (audioJob?.zip_ready || doneTracks.length > 0))) && (
                     <div className="download-job-actions">
-                      <a
-                        className="btn success small"
-                        href={primary.url}
-                        download={primary.filename}
-                        onClick={() => onMarkJobSaved(job.job_id)}
-                      >
-                        {primary.isSingleMp3 ? "Download MP3" : "Download Album (.zip)"}
-                      </a>
+                      {isVideo ? (
+                        <a className="btn success small" href={getVideoJobDownloadUrl(job.job_id)} download={videoJob?.filename || undefined} onClick={() => onMarkJobSaved(job.job_id)}>
+                          Download Video
+                        </a>
+                      ) : primary && (
+                        <a className="btn success small" href={primary.url} download={primary.filename} onClick={() => onMarkJobSaved(job.job_id)}>
+                          {primary.isSingleMp3 ? "Download MP3" : "Download Album (.zip)"}
+                        </a>
+                      )}
 
-                      {canPickFolder && doneTracks.length > 0 && (
+                      {!isVideo && canPickFolder && doneTracks.length > 0 && (
                         <button
                           type="button"
                           className="btn secondary small"
@@ -185,7 +189,7 @@ export default function DownloadsDrawer({
                         </button>
                       )}
 
-                      {doneTracks.length > 0 && (
+                      {!isVideo && doneTracks.length > 0 && (
                         <button
                           type="button"
                           className="btn secondary small"
