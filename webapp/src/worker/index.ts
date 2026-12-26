@@ -1222,6 +1222,86 @@ app.get("/api/jobs/:id/download", async (c) => {
   return new Response(runnerResp.body, { status: 200, headers });
 });
 
+
+// ---------------------------------------------------------------------------
+// Video Download Jobs
+// ---------------------------------------------------------------------------
+app.post("/api/video-jobs", async (c) => {
+  const email = c.get("userName");
+  const userId = c.get("userId");
+  const telemetry = extractClientTelemetry(c.req.raw);
+  const body = await c.req.json() as {
+    url?: string; video_quality?: string; audio_enabled?: boolean; audio_quality?: string;
+  };
+  const url = String(body.url || "").trim();
+  if (!url || url.length > 2048) return c.json({ error: "Enter a valid video URL (maximum 2048 characters)." }, 400);
+
+  const jobId = crypto.randomUUID();
+  let runnerResp: Response;
+  try {
+    runnerResp = await callRunner(c.env, "/video-jobs", {
+      method: "POST", userEmail: email, userId, telemetry,
+      body: {
+        job_id: jobId, url,
+        video_quality: body.video_quality || "best",
+        audio_enabled: body.audio_enabled !== false,
+        audio_quality: body.audio_quality || "best",
+      },
+    });
+  } catch {
+    return c.json({ error: "Host PC download server is offline." }, 503);
+  }
+  if (!runnerResp.ok) {
+    const errBody = await runnerResp.text();
+    return c.json({ error: errBody || `Runner rejected video job (${runnerResp.status})` }, runnerResp.status as 400);
+  }
+  logEvent("info", { event: "video_job_created", job_id: jobId, user: email });
+  return c.json(await runnerResp.json(), 202);
+});
+
+app.get("/api/video-jobs", async (c) => {
+  try {
+    const runnerResp = await callRunner(c.env, "/video-jobs", {
+      method: "GET", userEmail: c.get("userName"), userId: c.get("userId"), timeoutMs: 4000,
+    });
+    if (!runnerResp.ok) return c.json({ jobs: [], runner_offline: true });
+    return c.json(await runnerResp.json());
+  } catch {
+    return c.json({ jobs: [], runner_offline: true });
+  }
+});
+
+app.get("/api/video-jobs/:id", async (c) => {
+  try {
+    const runnerResp = await callRunner(c.env, `/video-jobs/${encodeURIComponent(c.req.param("id"))}`, {
+      method: "GET", userEmail: c.get("userName"), userId: c.get("userId"),
+    });
+    if (!runnerResp.ok) return c.json({ error: "Video job not found or expired." }, runnerResp.status as 404);
+    return c.json(await runnerResp.json());
+  } catch {
+    return c.json({ error: "Host PC download server is offline." }, 503);
+  }
+});
+
+app.get("/api/video-jobs/:id/download", async (c) => {
+  let runnerResp: Response;
+  try {
+    runnerResp = await callRunner(c.env, `/video-jobs/${encodeURIComponent(c.req.param("id"))}/download`, {
+      method: "GET", userEmail: c.get("userName"), userId: c.get("userId"),
+    });
+  } catch {
+    return c.json({ error: "Host PC download server is offline." }, 503);
+  }
+  if (!runnerResp.ok || !runnerResp.body) return c.json({ error: "Video file not ready or expired." }, runnerResp.status as 404);
+  const headers = new Headers();
+  headers.set("Content-Type", runnerResp.headers.get("Content-Type") || "application/octet-stream");
+  const disposition = runnerResp.headers.get("Content-Disposition");
+  if (disposition) headers.set("Content-Disposition", disposition);
+  const length = runnerResp.headers.get("Content-Length");
+  if (length) headers.set("Content-Length", length);
+  return new Response(runnerResp.body, { status: 200, headers });
+});
+
 // ---------------------------------------------------------------------------
 // Per-User Download History (D1)
 // ---------------------------------------------------------------------------
