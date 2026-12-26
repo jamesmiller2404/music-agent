@@ -42,11 +42,12 @@ def validate_video_url(value: str) -> str:
     except ValueError as exc:
         raise ValueError("Invalid video URL.") from exc
 
-    host = (parsed.hostname or "").lower().rstrip(".")
-    allowed = host in _ALLOWED_HOSTS
+    host = (parsed.hostname or "").lower()
+    netloc = parsed.netloc.lower()
+    allowed_authority = netloc in (host, f"{host}:443") and host in _ALLOWED_HOSTS
     if (
         parsed.scheme.lower() != "https"
-        or not allowed
+        or not allowed_authority
         or parsed.username is not None
         or parsed.password is not None
         or port not in (None, 443)
