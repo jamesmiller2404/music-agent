@@ -7,15 +7,12 @@ from typing import Any, Callable, Optional
 import yt_dlp
 
 
-_ALLOWED_HOSTS = (
-    "youtube.com",
-    "youtu.be",
-    "twitter.com",
-    "x.com",
-    "facebook.com",
-    "fb.watch",
-    "instagram.com",
-)
+_ALLOWED_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
+    "twitter.com", "www.twitter.com", "x.com", "www.x.com",
+    "facebook.com", "www.facebook.com", "m.facebook.com", "fb.watch",
+    "instagram.com", "www.instagram.com",
+}
 _VIDEO_HEIGHTS = {"best": None, "2160": 2160, "1440": 1440, "1080": 1080,
                   "720": 720, "480": 480, "360": 360}
 _AUDIO_BITRATES = {"best": None, "320": 320, "256": 256, "192": 192, "128": 128}
@@ -46,7 +43,7 @@ def validate_video_url(value: str) -> str:
         raise ValueError("Invalid video URL.") from exc
 
     host = (parsed.hostname or "").lower().rstrip(".")
-    allowed = any(host == root or host.endswith("." + root) for root in _ALLOWED_HOSTS)
+    allowed = host in _ALLOWED_HOSTS
     if (
         parsed.scheme.lower() != "https"
         or not allowed
