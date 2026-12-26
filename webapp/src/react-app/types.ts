@@ -154,8 +154,34 @@ export interface JobTrackState {
   error: string | null;
 }
 
+export interface VideoJobStateResponse {
+  job_id: string;
+  job_type: "video";
+  mode: "video";
+  album_label: string;
+  status: "queued" | "running" | "completed" | "failed";
+  stage?: string;
+  overall_percent?: number;
+  total_downloaded_mb?: number;
+  downloaded_mb?: number;
+  file_ready: boolean;
+  filename: string | null;
+  file_size_mb?: number | null;
+  video_quality?: string;
+  audio_enabled?: boolean;
+  audio_quality?: string;
+  speed_mbps?: number | null;
+  eta_sec?: number | null;
+  error?: string | null;
+  created_at?: number | null;
+  finished_at?: number | null;
+  expires_in_sec?: number | null;
+}
+export type DownloadJobStateResponse = JobStateResponse | VideoJobStateResponse;
+
 export interface JobStateResponse {
   job_id: string;
+  job_type?: "album" | "tracks";
   mode?: "album" | "tracks";
   album_label: string;
   status: "queued" | "running" | "completed" | "failed";
