@@ -413,7 +413,7 @@ export default function App() {
         </button>
         <button
           type="button"
-          className={`tab-btn ${tab === "tracks" ? "active" : ""}`
+          className={`tab-btn ${tab === "tracks" ? "active" : ""}`}
           onClick={() => setTab("tracks")}
         >
           Track Search
