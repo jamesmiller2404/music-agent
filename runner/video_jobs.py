@@ -82,8 +82,9 @@ def build_format_selector(
     audio_filter = f"[abr<={bitrate}]" if bitrate else ""
     return (
         f"bestvideo{height_filter}[ext=mp4]+bestaudio{audio_filter}[ext=m4a]/"
+        f"best{height_filter}[ext=mp4]{audio_filter}/"
         f"bestvideo{height_filter}+bestaudio{audio_filter}/"
-        f"bestvideo{height_filter}+bestaudio/best{height_filter}"
+        f"best{height_filter}{audio_filter}"
     )
 
 
