@@ -441,10 +441,83 @@ class VideoJobApiTests(unittest.TestCase):
         self.assertNotIn("job_type", serialized)
 
 
+
+    def test_mp3_job_list_excludes_video_jobs(self):
+        from server import list_jobs
+
+        fake_store = {
+            "album": {
+                "job_id": "album", "user_id": "test-user",
+                "job_type": "album", "mode": "album",
+                "album_label": "Album", "status": "queued",
+                "total_tracks": 1, "completed_tracks": 0,
+                "tracks": [{
+                    "index": 1, "track": 1, "title": "Track",
+                    "artist": "Artist", "album": "Album",
+                    "status": "queued", "stage": "queued",
+                    "percent": 0.0, "downloaded_mb": 0.0,
+                    "total_mb": None, "speed_mbps": None, "eta_sec": None,
+                    "file_size_mb": None, "filename": None,
+                    "downloaded_video_id": None, "error": None,
+                }],
+                "zip_path": None, "zip_filename": None, "zip_size_mb": None,
+            },
+            "video": {
+                "job_id": "video", "user_id": "test-user",
+                "job_type": "video", "album_label": "Video download",
+                "status": "queued", "created_at": 2.0,
+                "percent": 0.0, "downloaded_mb": 0.0,
+            },
+        }
+
+        with patch("server.jobs_store", fake_store):
+            result = list_jobs(x_user_id="test-user")
+
+        self.assertEqual([job["job_id"] for job in result["jobs"]], ["album"])
+
+    def test_mp3_job_detail_does_not_serialize_video_job(self):
+        from server import get_job
+
+        with patch("server.jobs_store", {
+            "video-job-123": {
+                "job_id": "video-job-123",
+                "job_type": "video",
+                "user_id": "test-user",
+            }
+        }):
+            with self.assertRaises(HTTPException) as caught:
+                get_job("video-job-123", x_user_id="test-user")
+
+        self.assertEqual(caught.exception.status_code, 404)
+
+    def test_video_job_list_and_detail_use_video_serializer(self):
+        from server import get_video_job, list_video_jobs
+
+        fake_store = {
+            "video-job-123": {
+                "job_id": "video-job-123",
+                "job_type": "video",
+                "user_id": "test-user",
+                "album_label": "Video download",
+                "status": "queued",
+                "stage": "queued",
+                "percent": 0.0,
+                "downloaded_mb": 0.0,
+                "created_at": 1.0,
+            }
+        }
+        with patch("server.jobs_store", fake_store):
+            listing = list_video_jobs(x_user_id="test-user")
+            detail = get_video_job("video-job-123", x_user_id="test-user")
+
+        self.assertEqual(listing["jobs"][0]["job_type"], "video")
+        self.assertEqual(detail["job_id"], "video-job-123")
+        self.assertNotIn("tracks", detail)
+
     def test_video_download_endpoint_returns_owned_video_file(self):
         import tempfile
         from pathlib import Path
-        from server import download_job_output
+        from server import download_video_job_output
 
         with tempfile.TemporaryDirectory() as temp_dir:
             video_path = Path(temp_dir) / "clip.mp4"
@@ -459,9 +532,8 @@ class VideoJobApiTests(unittest.TestCase):
                 }
             }
             with patch("server.jobs_store", fake_store):
-                response = download_job_output(
+                response = download_video_job_output(
                     "video-job-123",
-                    track=None,
                     x_user_id="test-user",
                 )
 
