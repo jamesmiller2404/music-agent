@@ -54,13 +54,13 @@ export default function VideoDownloader({ runnerOnline, runnerPaused, onJobsChan
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 14, marginTop: 16 }}>
           <div>
             <label className="field-label" htmlFor="video-quality">Video quality</label>
-            <select id="video-quality" className="input" value={videoQuality} onChange={(e) => setVideoQuality(e.target.value)}>
+            <select id="video-quality" className="select" value={videoQuality} onChange={(e) => setVideoQuality(e.target.value)}>
               <option value="best">Best available</option><option value="2160">Up to 4K</option><option value="1440">Up to 1440p</option><option value="1080">Up to 1080p</option><option value="720">Up to 720p</option><option value="480">Up to 480p</option><option value="360">Up to 360p</option>
             </select>
           </div>
           <div>
             <label className="field-label" htmlFor="audio-quality">Audio quality</label>
-            <select id="audio-quality" className="input" value={audioQuality} onChange={(e) => setAudioQuality(e.target.value)} disabled={!audioEnabled}>
+            <select id="audio-quality" className="select" value={audioQuality} onChange={(e) => setAudioQuality(e.target.value)} disabled={!audioEnabled}>
               <option value="best">Best available</option><option value="320">Up to 320 kbps</option><option value="256">Up to 256 kbps</option><option value="192">Up to 192 kbps</option><option value="128">Up to 128 kbps</option>
             </select>
           </div>
