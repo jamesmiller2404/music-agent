@@ -1459,6 +1459,7 @@ def _process_video_job(job_id: str) -> None:
             if current:
                 current.update({
                     "status": "completed", "stage": "completed", "percent": 100.0,
+                    "completed_tracks": 1,
                     "downloaded_mb": size_mb, "file_size_mb": size_mb,
                     "file_path": str(output_path), "filename": output_path.name,
                     "speed_mbps": None, "eta_sec": 0, "finished_at": time.time(),
