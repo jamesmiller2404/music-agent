@@ -1350,8 +1350,8 @@ def create_video_job(
 ):
     if indicator.paused:
         raise HTTPException(status_code=503, detail="Host PC has paused remote downloads. Try again later.")
-    if not FFMPEG_DIR:
-        raise HTTPException(status_code=503, detail="FFmpeg is required for video merging and conversion.")
+    if req.audio_enabled and not FFMPEG_DIR:
+        raise HTTPException(status_code=503, detail="FFmpeg is required when downloading video with audio.")
     if not x_user_id.strip():
         raise HTTPException(status_code=401, detail="Authenticated user identity is required.")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", req.job_id):
