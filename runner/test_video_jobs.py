@@ -66,6 +66,20 @@ class VideoFormatSelectorTests(unittest.TestCase):
         selector = build_format_selector(audio_quality="192")
         self.assertIn("[abr<=192]", selector)
 
+    def test_mp4_single_file_is_preferred_before_other_container_fallbacks(self):
+        selector = build_format_selector(video_quality="720")
+        mp4_single = selector.index("best[height<=720][ext=mp4]")
+        generic_separate = selector.index("bestvideo[height<=720]+bestaudio")
+        generic_single = selector.rindex("best[height<=720]")
+        self.assertLess(mp4_single, generic_separate)
+        self.assertLess(generic_separate, generic_single)
+
+    def test_audio_quality_filter_is_kept_on_single_file_fallbacks(self):
+        selector = build_format_selector(video_quality="720", audio_quality="128")
+        self.assertIn("best[height<=720][ext=mp4][abr<=128]", selector)
+        self.assertTrue(selector.endswith("best[height<=720][abr<=128]"))
+
+
     def test_rejects_unsupported_quality_options(self):
         with self.assertRaises(ValueError):
             build_format_selector(video_quality="8K")
