@@ -307,6 +307,139 @@ class VideoJobApiTests(unittest.TestCase):
         self.assertFalse(serialized["file_ready"])
         self.assertNotIn("tracks", serialized)
 
+
+    def test_allows_silent_video_without_ffmpeg(self):
+        from server import CreateVideoJobReq, create_video_job
+
+        fake_indicator = Mock()
+        fake_indicator.paused = False
+        fake_store = {}
+        fake_queue = Mock()
+        fake_shutdown = Mock()
+        fake_shutdown.is_set.return_value = False
+        payload = {
+            **self.valid_payload(),
+            "audio_enabled": False,
+        }
+        req = CreateVideoJobReq(**payload)
+
+        with (
+            patch("server.indicator", fake_indicator),
+            patch("server.FFMPEG_DIR", None),
+            patch("server.jobs_store", fake_store),
+            patch("server.job_queue", fake_queue),
+            patch("server.shutdown_requested", fake_shutdown),
+        ):
+            result = create_video_job(
+                req,
+                x_user_id="test-user",
+                x_user_email="test@example.com",
+                telemetry={},
+            )
+
+        self.assertEqual(result["status"], "queued")
+        fake_queue.put.assert_called_once_with("video-job-123")
+
+    def test_requires_ffmpeg_when_video_audio_is_enabled(self):
+        from server import CreateVideoJobReq, create_video_job
+
+        fake_indicator = Mock()
+        fake_indicator.paused = False
+        fake_queue = Mock()
+        req = CreateVideoJobReq(**self.valid_payload())
+
+        with (
+            patch("server.indicator", fake_indicator),
+            patch("server.FFMPEG_DIR", None),
+            patch("server.job_queue", fake_queue),
+        ):
+            with self.assertRaises(HTTPException) as caught:
+                create_video_job(
+                    req,
+                    x_user_id="test-user",
+                    x_user_email="test@example.com",
+                    telemetry={},
+                )
+
+        self.assertEqual(caught.exception.status_code, 503)
+        fake_queue.put.assert_not_called()
+
+    def test_video_processor_updates_job_and_saves_file(self):
+        import tempfile
+        from pathlib import Path
+        from server import _process_video_job
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            staging = Path(temp_dir)
+            job = {
+                "job_id": "video-job-123",
+                "job_type": "video",
+                "user_id": "test-user",
+                "user_email": "test@example.com",
+                "video_url": "https://youtu.be/abc123",
+                "video_quality": "720",
+                "audio_enabled": False,
+                "audio_quality": "best",
+                "status": "queued",
+                "telemetry": {},
+            }
+            fake_store = {"video-job-123": job}
+            fake_indicator = Mock()
+            output_path = staging / "video-job-123" / "clip.mp4"
+
+            def fake_download(url, output_dir, **kwargs):
+                self.assertEqual(url, "https://youtu.be/abc123")
+                self.assertEqual(kwargs["video_quality"], "720")
+                self.assertFalse(kwargs["audio_enabled"])
+                output_dir.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(b"video")
+                return output_path
+
+            with (
+                patch("server.STAGING_DIR", staging),
+                patch("server.jobs_store", fake_store),
+                patch("server.indicator", fake_indicator),
+                patch("server.job_queue", Mock()),
+                patch("server.download_video", side_effect=fake_download),
+                patch("server.FFMPEG_DIR", None),
+            ):
+                _process_video_job("video-job-123")
+
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["filename"], "clip.mp4")
+            self.assertEqual(job["file_size_mb"], 0.0)
+            fake_indicator.clear_activity.assert_called_once()
+
+    def test_album_serialization_keeps_existing_mp3_track_shape(self):
+        from server import _serialize_job
+
+        serialized = _serialize_job({
+            "job_id": "album-job-123",
+            "mode": "album",
+            "album_label": "Test Album",
+            "status": "completed",
+            "total_tracks": 1,
+            "completed_tracks": 1,
+            "zip_path": None,
+            "zip_filename": None,
+            "zip_size_mb": None,
+            "created_at": 1.0,
+            "tracks": [{
+                "index": 1, "track": 1, "title": "Track",
+                "artist": "Artist", "album": "Album",
+                "status": "completed", "stage": "done",
+                "percent": 100.0, "downloaded_mb": 1.0,
+                "total_mb": 1.0, "speed_mbps": None, "eta_sec": 0,
+                "file_size_mb": 1.0, "filename": "track.mp3",
+                "downloaded_video_id": "abc123", "error": None,
+            }],
+        })
+
+        self.assertEqual(serialized["mode"], "album")
+        self.assertEqual(serialized["tracks"][0]["filename"], "track.mp3")
+        self.assertNotIn("job_type", serialized)
+
+
     def test_video_download_endpoint_returns_owned_video_file(self):
         import tempfile
         from pathlib import Path
