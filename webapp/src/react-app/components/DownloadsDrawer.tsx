@@ -182,7 +182,7 @@ export default function DownloadsDrawer({
                           type="button"
                           className="btn secondary small"
                           disabled={isSavingFolder}
-                          onClick={() => handleSaveFolder(job)}
+                          onClick={() => audioJob && handleSaveFolder(audioJob)}
                           title="Choose a folder on your PC — automatically creates an album subfolder and saves all MP3s inside"
                         >
                           {isSavingFolder ? "Saving..." : "Save to Folder"}
