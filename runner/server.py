@@ -3,6 +3,7 @@
 import glob
 import hmac
 import json
+import mimetypes
 import os
 import queue
 import re
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field
 
 from indicator import ActivityIndicator, GeminiUsageTracker
 from safe_urls import canonicalize_youtube_url, download_cover_jpg, validate_artwork_url, youtube_video_id
+from video_jobs import build_format_selector, download_video, validate_video_url
 
 # Load root .env (shares FFMPEG_LOCATION / RUNNER_SECRET cleanly with CLI)
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -890,7 +892,13 @@ def _worker_loop() -> None:
         except queue.Empty:
             continue
         try:
-            _process_job(job_id)
+            with jobs_lock:
+                queued_job = jobs_store.get(job_id)
+                job_type = queued_job.get("job_type", "album") if queued_job else "album"
+            if job_type == "video":
+                _process_video_job(job_id)
+            else:
+                _process_job(job_id)
         except Exception as exc:
             print(f"❌ Job {job_id} crashed: {exc}")
             with jobs_lock:
@@ -1069,6 +1077,14 @@ class CreateJobReq(BaseModel):
     year: Optional[int] = None
     artwork_url: Optional[str] = Field(default=None, max_length=4096)
     tracks: list[JobTrackReq]
+
+
+class CreateVideoJobReq(BaseModel):
+    job_id: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=1, max_length=2048)
+    video_quality: str = "best"
+    audio_enabled: bool = True
+    audio_quality: str = "best"
 
 
 @app.get("/health", dependencies=[Depends(verify_secret)])
@@ -1325,7 +1341,175 @@ def create_job(
     }
 
 
+@app.post("/video-jobs", dependencies=[Depends(verify_secret)])
+def create_video_job(
+    req: CreateVideoJobReq,
+    x_user_id: str = Header(...),
+    x_user_email: str = Header(default="remote-user"),
+    telemetry: dict[str, str] = Depends(extract_telemetry_headers),
+):
+    if indicator.paused:
+        raise HTTPException(status_code=503, detail="Host PC has paused remote downloads. Try again later.")
+    if not FFMPEG_DIR:
+        raise HTTPException(status_code=503, detail="FFmpeg is required for video merging and conversion.")
+    if not x_user_id.strip():
+        raise HTTPException(status_code=401, detail="Authenticated user identity is required.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", req.job_id):
+        raise HTTPException(status_code=400, detail="Invalid job identifier.")
+
+    try:
+        safe_url = validate_video_url(req.url)
+        build_format_selector(req.video_quality, req.audio_enabled, req.audio_quality)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_record = {
+        "job_id": req.job_id,
+        "job_type": "video",
+        "user_id": x_user_id,
+        "user_email": x_user_email,
+        "album_label": "Video download",
+        "video_url": safe_url,
+        "video_quality": req.video_quality,
+        "audio_enabled": req.audio_enabled,
+        "audio_quality": req.audio_quality,
+        "telemetry": telemetry,
+        "status": "queued",
+        "stage": "queued",
+        "percent": 0.0,
+        "downloaded_mb": 0.0,
+        "total_mb": None,
+        "speed_mbps": None,
+        "eta_sec": None,
+        "file_path": None,
+        "filename": None,
+        "file_size_mb": None,
+        "error": None,
+        "total_tracks": 1,
+        "completed_tracks": 0,
+        "created_at": time.time(),
+    }
+
+    with jobs_lock:
+        if shutdown_requested.is_set():
+            raise HTTPException(status_code=503, detail="Runner is shutting down and is not accepting new downloads.")
+        if req.job_id in jobs_store:
+            raise HTTPException(status_code=409, detail="Duplicate job identifier.")
+        jobs_store[req.job_id] = job_record
+        job_queue.put(req.job_id)
+    indicator.set_queue_depth(job_queue.qsize())
+
+    return {"job_id": req.job_id, "status": "queued", "queue_position": job_queue.qsize()}
+
+
+def _process_video_job(job_id: str) -> None:
+    with jobs_lock:
+        job = jobs_store.get(job_id)
+        if not job:
+            return
+        job["status"] = "running"
+        job["stage"] = "starting"
+        job["started_at"] = time.time()
+        user_email = job["user_email"]
+        telemetry = job.get("telemetry") or {}
+        url = job["video_url"]
+        video_quality = job["video_quality"]
+        audio_enabled = job["audio_enabled"]
+        audio_quality = job["audio_quality"]
+
+    job_dir = _job_staging_dir(job_id)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    indicator.set_activity(
+        user_email, "Video download", "Starting video download",
+        queue_depth=job_queue.qsize(), notify=True,
+        action="Downloading Video", telemetry=telemetry,
+    )
+    indicator.record_event(
+        user_email, "Video Download Started", "Video download", telemetry=telemetry,
+        details=f"Video quality: {video_quality}; audio: {'on' if audio_enabled else 'off'}",
+    )
+
+    def update_progress(update: dict[str, Any]) -> None:
+        with jobs_lock:
+            current = jobs_store.get(job_id)
+            if current:
+                for key, value in update.items():
+                    if value is not None or key in ("speed_mbps", "eta_sec"):
+                        current[key] = value
+        stage = update.get("stage") or "downloading"
+        percent = update.get("percent")
+        label = f"Video {percent:.0f}%" if isinstance(percent, (int, float)) else stage.title()
+        indicator.set_activity(
+            user_email, "Video download", label,
+            queue_depth=job_queue.qsize(), action="Downloading Video", telemetry=telemetry,
+        )
+
+    try:
+        output_path = download_video(
+            url, job_dir,
+            video_quality=video_quality,
+            audio_enabled=audio_enabled,
+            audio_quality=audio_quality,
+            ffmpeg_location=FFMPEG_DIR,
+            on_progress=update_progress,
+        )
+        size_mb = round(output_path.stat().st_size / (1024 * 1024), 2)
+        with jobs_lock:
+            current = jobs_store.get(job_id)
+            if current:
+                current.update({
+                    "status": "completed", "stage": "completed", "percent": 100.0,
+                    "downloaded_mb": size_mb, "file_size_mb": size_mb,
+                    "file_path": str(output_path), "filename": output_path.name,
+                    "speed_mbps": None, "eta_sec": 0, "finished_at": time.time(),
+                })
+        indicator.record_event(
+            user_email, "Video Download Completed", output_path.name,
+            telemetry=telemetry, details=f"{size_mb} MB",
+        )
+    except Exception as exc:
+        with jobs_lock:
+            current = jobs_store.get(job_id)
+            if current:
+                current.update({
+                    "status": "failed", "stage": "failed", "error": str(exc)[:500],
+                    "speed_mbps": None, "eta_sec": None, "finished_at": time.time(),
+                })
+        indicator.record_event(
+            user_email, "Video Download Failed", "Video download",
+            telemetry=telemetry, details=str(exc)[:500],
+        )
+        print(f"❌ Video job {job_id} failed: {exc}")
+    finally:
+        indicator.clear_activity(queue_depth=job_queue.qsize())
+
+
 def _serialize_job(job: dict[str, Any]) -> dict[str, Any]:
+    if job.get("job_type") == "video":
+        finished_at = job.get("finished_at")
+        expires_in_sec = (
+            max(0, int(round(JOB_TTL_SECONDS - (time.time() - finished_at))))
+            if finished_at else None
+        )
+        file_path = job.get("file_path")
+        return {
+            "job_id": job["job_id"], "job_type": "video", "mode": "video",
+            "album_label": job.get("album_label", "Video download"),
+            "status": job["status"], "stage": job.get("stage", job["status"]),
+            "overall_percent": job.get("percent") or 0.0,
+            "total_downloaded_mb": job.get("downloaded_mb") or 0.0,
+            "file_ready": bool(file_path and os.path.isfile(file_path)),
+            "filename": job.get("filename"), "file_size_mb": job.get("file_size_mb"),
+            "video_quality": job.get("video_quality"),
+            "audio_enabled": job.get("audio_enabled"),
+            "audio_quality": job.get("audio_quality"),
+            "downloaded_mb": job.get("downloaded_mb") or 0.0,
+            "total_mb": job.get("total_mb"), "speed_mbps": job.get("speed_mbps"),
+            "eta_sec": job.get("eta_sec"), "error": job.get("error"),
+            "created_at": job.get("created_at"), "finished_at": finished_at,
+            "expires_in_sec": expires_in_sec,
+        }
+
     total_t = max(1, job["total_tracks"])
     active_frac = 0.0
     total_dl_mb = 0.0
@@ -1429,6 +1613,15 @@ def download_job_output(
         if not job or job["user_id"] != x_user_id:
             raise HTTPException(status_code=404, detail="Job not found.")
 
+        if job.get("job_type") == "video":
+            if track is not None:
+                raise HTTPException(status_code=400, detail="Video jobs do not have track downloads.")
+            video_path = job.get("file_path")
+            if not video_path or not os.path.isfile(video_path):
+                raise HTTPException(status_code=404, detail="Video file not ready or expired.")
+            media_type = mimetypes.guess_type(video_path)[0] or "application/octet-stream"
+            return FileResponse(video_path, media_type=media_type, filename=job.get("filename") or Path(video_path).name)
+
         if track is not None:
             match = next((t for t in job["tracks"] if t["index"] == track and t.get("file_path")), None)
             if not match or not os.path.isfile(match["file_path"]):
@@ -1452,10 +1645,10 @@ def monitor_state():
             {
                 "job_id": j["job_id"],
                 "user_email": j["user_email"],
-                "album_label": j["album_label"],
+                "album_label": j.get("album_label", "Video download"),
                 "status": j["status"],
-                "completed_tracks": j["completed_tracks"],
-                "total_tracks": j["total_tracks"],
+                "completed_tracks": j.get("completed_tracks", 0),
+                "total_tracks": j.get("total_tracks", 1),
                 "ip": (j.get("telemetry") or {}).get("ip", "Unknown"),
                 "location": (j.get("telemetry") or {}).get("location", "Unknown"),
             }
