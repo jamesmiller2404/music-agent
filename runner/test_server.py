@@ -406,6 +406,7 @@ class VideoJobApiTests(unittest.TestCase):
                 _process_video_job("video-job-123")
 
             self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["completed_tracks"], 1)
             self.assertEqual(job["filename"], "clip.mp4")
             self.assertEqual(job["file_size_mb"], 0.0)
             fake_indicator.clear_activity.assert_called_once()
