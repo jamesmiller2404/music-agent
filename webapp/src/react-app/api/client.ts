@@ -170,8 +170,15 @@ export function createDownloadJob(payload: {
   });
 }
 
-export function fetchJobs(): Promise<{ jobs: JobStateResponse[]; runner_offline?: boolean }> {
-  return apiJson<{ jobs: JobStateResponse[]; runner_offline?: boolean }>("/api/jobs");
+export async function fetchJobs(): Promise<{ jobs: JobStateResponse[]; runner_offline?: boolean }> {
+  const [audio, video] = await Promise.all([
+    apiJson<{ jobs: JobStateResponse[]; runner_offline?: boolean }>("/api/jobs"),
+    apiJson<{ jobs: VideoJobStateResponse[]; runner_offline?: boolean }>("/api/video-jobs"),
+  ]);
+  return {
+    jobs: [...(audio.jobs || []), ...(video.jobs || [])].sort((a, b) => (b.created_at || 0) - (a.created_at || 0)),
+    runner_offline: Boolean(audio.runner_offline && video.runner_offline),
+  };
 }
 
 export function fetchJobState(jobId: string): Promise<JobStateResponse> {
